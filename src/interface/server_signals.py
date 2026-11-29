@@ -940,20 +940,41 @@ class SignalsMixin:
                 data={"egress": info, "url": getattr(page, "url", "")},
             )
         if result.success and self._ws98_navigation_owned(action, params):
-            # WS-98 (#257·#172): 이 호출의 Enter·create(url) 가 연 대상 탭 주 문서가 귀속 프록시 502 — navigate 와 같은 판정·
-            # 모양(E_NAVIGATE_TIMEOUT + egress·url, nav_failure 는 _attach_nav_failure). 입력·탭 생성은 이미 일어났다:
-            # retry_safe=false·재관찰. create 는 부른 쪽이 이 판정을 유지한 채 새 탭을 되돌린다.
-            failed = self._error_result(
-                action,
-                ErrorCode.NAVIGATE_TIMEOUT,
-                f"이동 실패: {info['code']}: {info['host']}",
-                data={"egress": info, "url": getattr(page, "url", "")},
-            )
-            failed.retry_safe = False
-            failed.reobserve_required = True
-            return failed
+            if self._ws98_enter_tail_window(action):
+                # WS-98 R1 (G1): nav_settle=False type_text Enter 의 기존 실패 계열(enter_tail_final 의 E_TIMEOUT)이 아직 걸릴
+                # 수 있는 구간 — 여기서는 기준 그대로(egress 만 싣는다) 두고, 부른 쪽이 enter_tail_final 에 이 실패를 넘겨 기존
+                # 모양으로 바꾼다(판정 순서·경합과 무관하게 기존 모양 우선).
+                from actions.dispatcher import CALL_OWNER
+
+                CALL_OWNER.get()["tail_upstream"] = (info, getattr(page, "url", ""))
+            else:
+                return self._ws98_upstream_failed(action, info, getattr(page, "url", ""))
         result.data["egress"] = info
         return result
+
+    def _ws98_upstream_failed(self, action: ActionType, info: Dict[str, Any], url: Any) -> ActionResult:
+        """WS-98 (#257·#172): 이 호출의 Enter·create(url) 가 연 대상 탭 주 문서가 귀속 프록시 502 — navigate 와 같은 판정·
+        모양(E_NAVIGATE_TIMEOUT + egress·url, nav_failure 는 _attach_nav_failure). 입력·탭 생성은 이미 일어났다:
+        retry_safe=false·재관찰. create 는 부른 쪽이 이 판정을 유지한 채 새 탭을 되돌린다."""
+        failed = self._error_result(
+            action,
+            ErrorCode.NAVIGATE_TIMEOUT,
+            f"이동 실패: {info['code']}: {info['host']}",
+            data={"egress": info, "url": url},
+        )
+        failed.retry_safe = False
+        failed.reobserve_required = True
+        return failed
+
+    def _ws98_enter_tail_window(self, action: ActionType) -> bool:
+        """WS-98 R1 (G1): 이 호출이 nav_settle=False type_text Enter(마감 있는 소유 리스너)이고 아직 enter_tail_final 앞인가."""
+        from actions.dispatcher import CALL_OWNER
+
+        owner = CALL_OWNER.get()
+        if owner is None or action is not ActionType.TYPE_TEXT or owner.get("tail_done"):
+            return False
+        watch = owner.get("watch")
+        return watch is not None and getattr(watch, "deadline", None) is not None
 
     def _ws98_navigation_owned(self, action: ActionType, params: Dict[str, Any]) -> bool:
         """WS-98: 이 호출이 소유한 문서 이동인가 — Enter(리스너를 건 type_text·press_key) 또는 url 을 준 create(새 탭 소유)."""

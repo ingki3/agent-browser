@@ -365,6 +365,12 @@ class ToolsMixin:
             finally:
                 from actions.dispatcher import release_call_owner
 
+                pending = owner.pop("recipe_post", None)
+                if pending is not None:
+                    try:  # WS-98 R1: 최종 판정 전에 끝난 호출 — 자리 제외(뒤 기록이 막히지 않게)
+                        pending[0].settle_post(pending[1], None)
+                    except Exception:  # noqa: BLE001 - 기록 실패가 정리(리스너 해제·등록 해제)를 막지 않는다
+                        logger.debug("레시피 자리 정리 중 기록 실패", exc_info=True)
                 release_call_owner(owner)  # WS-98: 이 호출이 건 Enter 리스너는 모든 출구에서 뗀다
                 CALL_OWNER.reset(owner_token)
                 self._navigation_scope.reset(navigation_token)
@@ -869,14 +875,26 @@ class ToolsMixin:
             if isinstance(after_enter, dict) and "after_enter" not in result.data:
                 # WS-91 (#246): 미룬 키 뒤 확인(press_key Enter)이 정한 Enter 뒤 상태 — 고정 어휘·숫자만.
                 result.data["after_enter"] = dict(after_enter)
+        # WS-98 R1 (G1): nav_settle=False type_text Enter 는 여기까지가 기존 실패 계열(E_TIMEOUT)이 걸리는 구간 — 그 안에서 본
+        # 귀속 프록시 실패(서버 꼬리가 먼저 봤든 지금 보든)는 새 E_NAVIGATE_TIMEOUT 이 아니라 enter_tail_final 의 기존 모양으로.
+        window = owner is not None and self._ws98_enter_tail_window(action)
+        if window and result.success:
+            result = self._attach_upstream_failure(action, params, result, upstream_before)  # 구간 안: egress 만 싣는다
+        forced = owner.get("tail_upstream") if window and owner is not None else None
         final = getattr(self._dispatcher, "enter_tail_final", None)
         if callable(final):
             # WS-91 R1 B2 (#253): 반환 직전 동기 확인 — 이 뒤로 이벤트를 받는 await 가 없다(레시피 기록·응답 가림은 동기).
             # 서버 꼬리(차단 판정 등) 중 Enter 이동이 실패·오류 문서였으면 기준 실패 계열, egress 판정은 기존 그대로 다시.
-            checked = final(result)
+            checked = final(result, force=True) if forced is not None and result.success else final(result)
             if checked is not result and isinstance(checked, ActionResult):
                 result = self._attach_egress_block(action, params, checked, blocks_before, target_href=target_href,
                                                    call_pages=self._call_pages(checked))
+        if owner is not None:
+            owner["tail_done"] = True  # 이 뒤(바깥 꼬리 포함)의 새 판정은 기준이 성공으로 내던 결과에만
+            if forced is not None and result.success:
+                # 기존 모양으로 바꾸지 못했다(리스너·기대값 없음) — 거짓 성공 대신 새 판정 모양 그대로.
+                result = self._attach_nav_failure(action, params,
+                                                  self._ws98_upstream_failed(action, forced[0], forced[1]))
         if owner is not None and owner.get("watch") is not None:
             # WS-98 (#257): 이 호출의 Enter — 오류 문서·문서 요청 실패면 기존 navigate 실패 모양(이미 실패한 결과는 그대로).
             # public return 직전에 한 번 더 본다(그때 쓸 귀속 판정 입력·승인 결과 갱신 정보를 남긴다).
@@ -898,8 +916,13 @@ class ToolsMixin:
                 self._recipes.reset("tab_changed")
             elif owner is not None and (owner.get("watch") is not None or owner.get("nav") is not None):
                 # WS-98 (#257·#259): Enter·navigate 의 성공 기록은 public return 직전 최종 판정 뒤에만 확정한다(_public_final).
-                owner["recipe_post"] = (action, params, recipe_pre, used is not None or via is not None,
-                                        list(result.data))
+                # R1: 자리는 지금(직렬화 안 — 실행 순서) 받는다. 뒤 호출의 기록·끊기는 이 자리가 채워질 때까지 그 순서로 선다.
+                slot = self._recipes.reserve_post(action, params, recipe_pre, used is not None or via is not None)
+                if slot is not None:
+                    stale = owner.get("recipe_post")
+                    if stale is not None:
+                        stale[0].settle_post(stale[1], None)  # 같은 호출의 앞 자리(있을 수 없음) — 줄이 막히지 않게 제외
+                    owner["recipe_post"] = (self._recipes, slot, list(result.data))
             else:
                 self._recipes.post(action, params, recipe_pre, result, used is not None or via is not None)
             from interface.server_batch import batch_internal
@@ -1021,11 +1044,11 @@ class ToolsMixin:
                     self._reattach_outcome(owner, checked)
                 result = checked
         post = owner.pop("recipe_post", None)
-        if post is not None and self._recipes is not None:
-            p_action, p_params, p_pre, p_approved, keys_at_post = post
+        if post is not None:
+            recipes, slot, keys_at_post = post
             data = result.data if isinstance(result.data, dict) else {}
             outer_keys = [k for k in data if k not in keys_at_post]
-            self._recipes.post(p_action, p_params, p_pre, result, p_approved)
+            recipes.settle_post(slot, result)  # R1: 실행 순서 자리에 최종 결과로(앞 자리가 남았으면 그 뒤에 순서대로)
             data = result.data if isinstance(result.data, dict) else {}
             added = [k for k in data if k not in keys_at_post and k not in outer_keys]
             if added and outer_keys:

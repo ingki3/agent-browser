@@ -5104,18 +5104,19 @@ class ActionDispatcher:
         self.last_after_enter = None
         self._enter_expect = None
 
-    def enter_tail_final(self, result: ActionResult) -> ActionResult:
+    def enter_tail_final(self, result: ActionResult, force: bool = False) -> ActionResult:
         """R1 B2 (#253): call_tool 반환 직전 **동기** 확인(왕복 0) — nav_settle=False type_text Enter 뒤 그 리스너가 메인 프레임
         문서 요청 실패(ERR_ABORTED 제외)를 봤거나 지금 주 프레임이 오류 문서(chrome-error)면, 성공 결과를 기준 실패 계열
         (E_TIMEOUT·기존 '사후조건 미충족(기대값 … != 실제 None)' 문구·재관찰)로 바꾼다. 서버가 붙인 신호(차단·상태 등)는 그대로
         두고 효과 신호(signals·element_id)만 뺀다. after_enter 가 있었으면 지금 문서 상태로 다시 정한다. 확인 뒤 리스너를 뗀다.
         press_key 는 기준이 성공(키를 보냄)이라 판정을 바꾸지 않는다(after_enter.document 만 지금 기록 — take_after_enter).
-        마감·반환 뒤의 실패는 모른다(문서화된 한계)."""
+        마감·반환 뒤의 실패는 모른다(문서화된 한계). WS-98 R1 (G1): force=True 는 서버가 이 구간 안에서 본 이 Enter 의 귀속 프록시
+        실패 — 리스너 기록과 같게 기존 실패 계열로 바꾼다(새 E_NAVIGATE_TIMEOUT 보다 기존 모양 우선)."""
         watch = self.__dict__.get("_enter_watch")
         expect, self._enter_expect = self.__dict__.get("_enter_expect"), None
         try:
             if (watch is None or expect is None or not result.success or result.action is not ActionType.TYPE_TEXT
-                    or watch.deadline is None or not watch.final_failed()):
+                    or watch.deadline is None or not (force or watch.final_failed())):
                 return result
             text, conceal = expect
             empty = PageStateSnapshot(url="", dom_node_count=0)
