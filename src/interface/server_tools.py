@@ -253,6 +253,11 @@ class ToolsMixin:
         self._inflight += 1
         navigation_scope = AsyncExitStack()
         navigation_token = self._navigation_scope.set(navigation_scope)
+        # WS-98: 이 호출이 소유하는 판정 자리(Enter 리스너·navigate 대상·create 되돌림·미룬 레시피 기록) — finally 에서 정리.
+        from actions.dispatcher import CALL_OWNER
+
+        owner: Dict[str, Any] = {}
+        owner_token = CALL_OWNER.set(owner)
         try:
             if refused_early is not None:
                 result = refused_early
@@ -278,6 +283,9 @@ class ToolsMixin:
                 await self._attach_robots(result)
             if action in CHALLENGE_CHECK_ACTIONS and "document" not in result.data:
                 await self._attach_block_hint(result)
+            # WS-98 (#257·#259): public return 직전 **동기** 최종 판정 — 이 뒤로 await 가 없다(가림·크기 맞춤은 동기). 서버 꼬리
+            # (관찰 안내·robots·차단 안내) 중에 커밋된 오류 문서·빈 문서까지 본다. 미룬 레시피 기록은 이 판정 뒤에만.
+            result = self._public_final(action, result, owner)
             # WS-63 C R2: 최종 응답 기준 — robots 금지가 실렸으면 인계 안내를 뺀다(부착 순서 무관).
             from interface.server_signals import settle_handoff
 
@@ -355,6 +363,10 @@ class ToolsMixin:
                 # Same lifetime as the recursive first retry, including MCP postprocessing.
                 await navigation_scope.aclose()
             finally:
+                from actions.dispatcher import release_call_owner
+
+                release_call_owner(owner)  # WS-98: 이 호출이 건 Enter 리스너는 모든 출구에서 뗀다
+                CALL_OWNER.reset(owner_token)
                 self._navigation_scope.reset(navigation_token)
                 self._inflight -= 1
                 if capture:
@@ -830,6 +842,15 @@ class ToolsMixin:
                                            call_pages=self._call_pages(result))
         result = self._attach_upstream_failure(action, params, result, upstream_before)
         result = self._relation_error_failure(action, result, upstream_before)
+        from actions.dispatcher import CALL_OWNER
+
+        owner = CALL_OWNER.get()
+        if (owner is not None and "create" in owner and action is ActionType.TAB_CONTROL and not result.success
+                and result.error_code is ErrorCode.NAVIGATE_TIMEOUT):
+            # WS-98 (#172): 새 탭에서 판정한 귀속 프록시 실패 — 그 판정을 유지한 채 이 호출이 만든 탭을 되돌린다(직렬화 안).
+            rollback = getattr(self._dispatcher, "rollback_create", None)
+            if callable(rollback):
+                result = await rollback(result)
         if self._pending_gate_basis is not None:
             result.data.setdefault("gate_basis", self._pending_gate_basis)
             self._pending_gate_basis = None
@@ -856,6 +877,13 @@ class ToolsMixin:
             if checked is not result and isinstance(checked, ActionResult):
                 result = self._attach_egress_block(action, params, checked, blocks_before, target_href=target_href,
                                                    call_pages=self._call_pages(checked))
+        if owner is not None and owner.get("watch") is not None:
+            # WS-98 (#257): 이 호출의 Enter — 오류 문서·문서 요청 실패면 기존 navigate 실패 모양(이미 실패한 결과는 그대로).
+            # public return 직전에 한 번 더 본다(그때 쓸 귀속 판정 입력·승인 결과 갱신 정보를 남긴다).
+            owner["upstream"] = (params, upstream_before)
+            owner["egress_before"] = (blocks_before, target_href)
+            owner["approval_used"] = (used, via)
+            result = self._enter_error_recheck(action, params, result, owner, blocks_before, target_href)
         self._attach_remembered_identity(remembered, result)
         if action is ActionType.NAVIGATE and "document" not in result.data:
             retried = await self._retry_headless_navigation(name, arguments, params, result)
@@ -868,6 +896,10 @@ class ToolsMixin:
             elif result.data.get("tab_closed") is not None or result.data.get("tabs_changed"):
                 # WS-83: 효과가 이 탭 밖(닫힘·opener 관계 탭 이동)이라 재생 사후 확인이 볼 수 없다 — 궤적을 끊는다.
                 self._recipes.reset("tab_changed")
+            elif owner is not None and (owner.get("watch") is not None or owner.get("nav") is not None):
+                # WS-98 (#257·#259): Enter·navigate 의 성공 기록은 public return 직전 최종 판정 뒤에만 확정한다(_public_final).
+                owner["recipe_post"] = (action, params, recipe_pre, used is not None or via is not None,
+                                        list(result.data))
             else:
                 self._recipes.post(action, params, recipe_pre, result, used is not None or via is not None)
             from interface.server_batch import batch_internal
@@ -932,6 +964,74 @@ class ToolsMixin:
         if pin is None or not callable(scope):
             return contextlib.nullcontext()
         return scope(pin)
+
+    # -- WS-98: 거짓 성공 최종 판정 ------------------------------------------------------
+
+    def _enter_error_recheck(self, action: ActionType, params: Dict[str, Any], result: ActionResult,
+                             owner: Dict[str, Any], blocks_before: int, target_href: Any) -> ActionResult:
+        """WS-98 (#257): 이 호출이 소유한 Enter 리스너로 성공 결과를 동기 재판정 — 바뀌면 egress 판정(기존 enter_tail_final 과
+        같은 순서)을 다시 하고 승인 증표·정책 결과(outcome)를 지금 결과로 갱신한다."""
+        final = getattr(self._dispatcher, "enter_error_final", None)
+        watch = owner.get("watch")
+        if not callable(final) or watch is None or not result.success:
+            return result
+        checked = final(result, watch)
+        if checked is result:
+            return result
+        checked = self._attach_egress_block(action, params, checked, blocks_before, target_href=target_href,
+                                            call_pages=self._call_pages(checked))
+        self._reattach_outcome(owner, checked)
+        return checked
+
+    def _reattach_outcome(self, owner: Dict[str, Any], result: ActionResult) -> None:
+        """WS-98: 결과가 성공→실패로 바뀌었다 — 승인 증표·정책 실행 결과(outcome)도 지금 결과로(이미 붙인 succeeded 를 덮는다)."""
+        used, via = owner.get("approval_used") or (None, None)
+        if used is not None:
+            self._attach_approval_outcome(used, result)
+        elif via is not None:
+            self._attach_via_outcome(via, result)
+
+    def _public_final(self, action: Optional[ActionType], result: ActionResult, owner: Dict[str, Any]) -> ActionResult:
+        """WS-98 (#257·#259): public return 직전 **동기** 최종 판정(이 뒤로 await 없음) + 미룬 레시피 기록 확정.
+
+        * Enter: 이 호출의 리스너로 오류 문서·문서 요청 실패, 그리고 귀속 프록시 502(navigate 와 같은 판정)를 다시 본다.
+        * navigate: 그 요청의 대상 탭 최종 주소가 요청하지 않은 about:blank 면 기존 이동 실패 모양.
+        * 미룬 레시피 기록은 최종 결과로(실패면 기존처럼 궤적을 끊는다). 기록이 붙이는 키(recipe_saved)는 원래 자리(서버 꼬리가
+          붙인 키 앞)로 — 판정이 바뀌지 않은 응답은 기존과 같은 바이트다.
+        """
+        if action is None or not owner:
+            return result
+        if owner.get("watch") is not None and result.success:
+            upstream = owner.get("upstream")
+            blocks_before, target_href = owner.get("egress_before") or (0, None)
+            result = self._enter_error_recheck(action, upstream[0] if upstream else {}, result, owner, blocks_before,
+                                               target_href)
+            if result.success and upstream is not None:
+                checked = self._attach_upstream_failure(action, upstream[0], result, upstream[1])
+                if checked is not result:
+                    self._reattach_outcome(owner, checked)
+                result = checked
+        nav = owner.get("nav")
+        if nav is not None and action is ActionType.NAVIGATE and result.success:
+            final = getattr(self._dispatcher, "unrequested_blank_final", None)
+            if callable(final):
+                checked = final(result, nav[0], nav[1])
+                if checked is not result:
+                    checked = self._attach_nav_failure(action, {"url": nav[0]}, checked)
+                    self._reattach_outcome(owner, checked)
+                result = checked
+        post = owner.pop("recipe_post", None)
+        if post is not None and self._recipes is not None:
+            p_action, p_params, p_pre, p_approved, keys_at_post = post
+            data = result.data if isinstance(result.data, dict) else {}
+            outer_keys = [k for k in data if k not in keys_at_post]
+            self._recipes.post(p_action, p_params, p_pre, result, p_approved)
+            data = result.data if isinstance(result.data, dict) else {}
+            added = [k for k in data if k not in keys_at_post and k not in outer_keys]
+            if added and outer_keys:
+                result.data = {**{k: v for k, v in data.items() if k not in added and k not in outer_keys},
+                               **{k: data[k] for k in added}, **{k: data[k] for k in outer_keys}}
+        return result
 
     def _error_result(
         self,

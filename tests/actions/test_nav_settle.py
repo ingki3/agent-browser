@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 from actions import dispatcher as dmod
-from contracts import ActionType
+from contracts import ActionType, ErrorCode
 
 
 def _chromium_available() -> bool:
@@ -368,7 +368,13 @@ async def test_enter_to_non_document_proceeds_quickly(server, path, reason):
         elapsed = (time.perf_counter() - t0) * 1000
         url = page.url
         await b.close()
-    assert r.success, r.error_message
+    if reason == "request_failed":
+        # WS-98 (#257): Enter 의 주 프레임 문서 요청 실패(ERR_ABORTED 아님 — 연결 끊김)는 기존 navigate 실패 모양이다(곧바로
+        # 진행은 같다 — 아래 시간·nav_aborted·커밋 없음 단정 그대로). 입력은 이미 보냈으니 재관찰.
+        assert not r.success and r.error_code is ErrorCode.NAVIGATE_TIMEOUT, (r.error_code, r.error_message)
+        assert r.retry_safe is False and r.reobserve_required is True and r.data.get("nav_failure"), r.data
+    else:
+        assert r.success, r.error_message
     if reason in ("download", "status_204"):
         # CPU 부하에서 Chromium 이 첨부·204 응답을 requestfailed 로 먼저 알리기도 한다(곧바로
         # 진행은 같다). 응답별 판정 자체는 아래 가짜 객체 단위 테스트가 고정한다.
@@ -376,7 +382,7 @@ async def test_enter_to_non_document_proceeds_quickly(server, path, reason):
     else:
         assert r.data.get("nav_aborted") == reason, r.data
     assert r.data.get("nav_committed") is False
-    assert r.reobserve_required is False
+    assert r.reobserve_required is (reason == "request_failed")
     assert url.endswith("/"), url
     assert elapsed < 1000, elapsed
 

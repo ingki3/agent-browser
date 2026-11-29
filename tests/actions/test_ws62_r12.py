@@ -154,9 +154,27 @@ def test_inputs_and_verification_same_as_archive():
             pytest.skip("git archive 없음")
         assert (ROOT / rel).read_text(encoding="utf-8") == arch, rel
     arch = _git_show("src/actions/verification.py")
+    if arch is None:
+        pytest.skip("git archive 없음")
     now = (ROOT / "src" / "actions" / "verification.py").read_text(encoding="utf-8")
+    # WS-98 (#167): GROUP_CHANGED 의 **표시 문장(detail)만** 고정 어휘로 바뀌었다 — 판정(fresh·reason·observed_group)·탐침 JS 는
+    # 그대로이므로 기준 동일성은 'import 한 줄 + 이 detail 블록' 만 다른 것으로 고정한다(다른 줄이 바뀌면 여기서 실패).
+    old_detail = (
+        "            why = str(group.get(\"why\") or \"확인 실패\")\n"
+        "            if before is not None and now is not None:\n"
+        "                detail = f\"묶음 '{safe_page_text(pin_display(before))}' -> '{safe_page_text(pin_display(now))}'\"\n"
+        "            else:\n"
+        "                detail = f\"묶음 확인 실패({safe_page_text(why)})\"\n")
+    new_detail = (
+        "            # WS-98 (#167, R17 방식): detail 은 바뀐 **종류**만 고정 어휘로 — 지문(pin)·why·예외의 원문·부분 문자열은 싣지\n"
+        "            # 않는다(승인 증표·elicitation·heal_disabled·숨긴 라벨·batch/재생·작업 기록·CLI 가 이 문장을 그대로 옮긴다).\n"
+        "            # 판정(fresh=False·reason)과 내부 비교용 observed_group 은 그대로. 지문이 없거나 판정 실패면 unknown.\n"
+        "            from actions.group_changed import detail_for\n"
+        "\n"
+        "            detail = detail_for(before, now)\n")
+    assert arch.count(old_detail) == 1
     assert now == arch.replace("from perception.repeated import GROUP_CHECK_JS, pin_display",
-                               "from perception.repeated_v1160 import GROUP_CHECK_JS, pin_display")
+                               "from perception.repeated_v1160 import GROUP_CHECK_JS").replace(old_detail, new_detail)
 
 
 def _func_spans(src: str, cls: str) -> Dict[str, Tuple[int, int]]:

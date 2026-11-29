@@ -25,7 +25,7 @@ from typing import Any, Dict, List, Optional
 
 from contracts import ErrorCode
 from perception.engine import ElementHandle
-from perception.repeated_v1160 import GROUP_CHECK_JS, pin_display
+from perception.repeated_v1160 import GROUP_CHECK_JS
 from perception.sanitizer import ACCESSIBLE_NAME_JS
 
 #: shadow DOM을 관통하는 요소 조회 헬퍼 (JS).
@@ -242,11 +242,12 @@ async def verify_staleness(
         if not group.get("ok"):
             now = group.get("now")
             before = getattr(handle, "group_heading", None)
-            why = str(group.get("why") or "확인 실패")
-            if before is not None and now is not None:
-                detail = f"묶음 '{safe_page_text(pin_display(before))}' -> '{safe_page_text(pin_display(now))}'"
-            else:
-                detail = f"묶음 확인 실패({safe_page_text(why)})"
+            # WS-98 (#167, R17 방식): detail 은 바뀐 **종류**만 고정 어휘로 — 지문(pin)·why·예외의 원문·부분 문자열은 싣지
+            # 않는다(승인 증표·elicitation·heal_disabled·숨긴 라벨·batch/재생·작업 기록·CLI 가 이 문장을 그대로 옮긴다).
+            # 판정(fresh=False·reason)과 내부 비교용 observed_group 은 그대로. 지문이 없거나 판정 실패면 unknown.
+            from actions.group_changed import detail_for
+
+            detail = detail_for(before, now)
             return StalenessResult(
                 fresh=False,
                 reason=StalenessReason.GROUP_CHANGED,

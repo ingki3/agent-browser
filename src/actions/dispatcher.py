@@ -292,6 +292,19 @@ def _is_error_document(url: Any) -> bool:
     return str(url or "").startswith("chrome-error://")
 
 
+#: WS-98 (#259): 요청하지 않은 빈 문서로 끝난 navigate 의 고정 실패 문구(주소·원인 원문 없음).
+UNREQUESTED_BLANK_MESSAGE = "요청하지 않은 빈 문서로 이동이 끝남(about:blank) — 다시 관찰하거나 같은 주소로 다시 시도하세요."
+
+
+def _unrequested_blank(requested: Any, final_url: Any) -> bool:
+    """WS-98 (#259): 요청 주소가 about:blank 가 아닌데 대상의 최종 주소가 정확히 about:blank 인가.
+
+    data:·about:srcdoc·about:blank#… 등은 판단하지 않는다(기존 동작 보존). 요청을 읽지 못하면 False."""
+    if not isinstance(requested, str) or not requested.strip():
+        return False
+    return str(final_url or "") == "about:blank" and requested.strip().lower() != "about:blank"
+
+
 def _page_closed(page: Any) -> bool:
     """Page 가 확실히 닫혔는가(WS-83). 가짜 페이지·읽기 실패는 닫히지 않은 것으로 본다(is_closed() 가 정확히 True 일 때만)."""
     is_closed = getattr(page, "is_closed", None)
@@ -519,6 +532,10 @@ class _EnterWatch(_NavWatch):
     def __init__(self, page: Any) -> None:
         self.failed = False
         self.deadline: Optional[float] = None
+        #: WS-98: 호출 소유(서버 CALL_OWNER) — 다음 dispatch 입구 초기화가 떼지 않고 소유 호출의 finally 가 뗀다.
+        self.owned = False
+        #: WS-98: 실패한 메인 프레임 문서 요청의 net 오류(원인 kind 분류용, navigate 의 failed_navs 와 같은 쓰임).
+        self.errors: List[str] = []
         super().__init__(page)
 
     def final_failed(self) -> bool:
@@ -541,6 +558,7 @@ class _EnterWatch(_NavWatch):
                 text = ""
             if "ERR_ABORTED" not in text:
                 self.failed = True
+                self.errors.append(text)
                 self._changed.set()
         super()._on_failed(request)
 
@@ -1694,6 +1712,29 @@ _KEY_PREFETCH_MAX_AGE_S = 0.25
 #: WS-78 R1 R3: 서버가 일반 칸의 키 뒤 확인을 기존 차단 판정(detect_challenge)과 겹쳐 돌릴 때 주는 자리(목록) —
 #: 디스패처는 확인 작업(Task)을 여기에 넣고 기다리지 않는다. 자리가 없으면(디스패처 직접 사용) 그 자리에서 기다린다.
 KEY_AFTER_DEFER: ContextVar[Optional[List[Any]]] = ContextVar("press_key_after_defer", default=None)
+#: WS-98: 서버가 한 도구 호출(call_tool)마다 주는 소유 자리(dict) — 그 호출이 건 Enter 리스너(watch·watches)·navigate 대상
+#: (nav)·create 되돌림 정보(create)를 디스패처 인스턴스가 아니라 **호출**이 갖는다. 다음 호출의 dispatch 입구 초기화가 이
+#: 호출의 리스너를 떼지 않고, 서버는 public return 직전 최종 판정 뒤 finally 에서 뗀다. 자리가 없으면(디스패처 직접 사용 —
+#: run CLI) 디스패처 끝에서 판정하고 다음 dispatch 입구에서 뗀다(기존).
+CALL_OWNER: ContextVar[Optional[Dict[str, Any]]] = ContextVar("ws98_call_owner", default=None)
+
+
+def _owner_put(key: str, value: Any) -> None:
+    owner = CALL_OWNER.get()
+    if owner is not None:
+        owner[key] = value
+
+
+def release_call_owner(owner: Optional[Dict[str, Any]]) -> None:
+    """WS-98: 호출이 소유한 Enter 리스너를 모두 뗀다(모든 출구 — 서버 _route_tool_call 의 finally)."""
+    if not owner:
+        return
+    for watch in owner.pop("watches", []):
+        try:
+            watch.close()
+        except Exception:  # noqa: BLE001 — 닫힌 페이지: 무해
+            pass
+    owner.pop("watch", None)
 #: WS-78 R1(#200): 미지원 키 오류 문구 상한 — 키 원문(에이전트 유래)을 가린 뒤 고정 길이로 자른다(WS-75 순서).
 KEY_ERROR_MAX_CHARS = 600
 _KEY_ERROR_TEXT_CHARS = 300
@@ -1979,6 +2020,8 @@ class ActionDispatcher:
         #: WS-91: 그 Enter 뒤 메인 프레임 문서 요청 리스너(_EnterWatch) — R1 B2: call_tool 반환 직전 확인(enter_tail_final)·다음
         #: dispatch 입구가 뗀다.
         self._enter_watch: Optional[_EnterWatch] = None
+        #: WS-98 (#259): 이 dispatch 의 navigate (요청 주소, 대상 page) — 디스패처 끝 최종 blank 판정(직접 호출 경로).
+        self._ws98_nav: Optional[Tuple[Any, Any]] = None
         #: R1 B2: 그 type_text 의 (기대값, 가림 여부) — 반환 직전 확인이 기준 실패 문구를 만든다.
         self._enter_expect: Optional[Tuple[Any, bool]] = None
         #: WS-91 (#246): Enter 를 보낸 그 고정 노드의 정체·Enter 직전 값(내부 비교용)·params — after_enter 판독용.
@@ -3842,6 +3885,13 @@ class ActionDispatcher:
             # 호출자가 치환 성공 여부를 알 수 있어야 한다. 조용히 실패하면
             # 사용자는 키 이름이 그대로 입력된 것을 눈치채지 못한다.
             result.data["secret_resolved"] = secret_resolved
+        if CALL_OWNER.get() is None:
+            # WS-98 (#257·#259): 서버 없이 디스패처를 직접 부르는 경로(run CLI) — 디스패처 끝 동기 최종 판정. 서버 호출은
+            # public return 직전에 같은 판정을 한다(서버 꼬리 중의 이동까지 — 여기서 하면 기존 서버 판정 순서가 바뀐다).
+            result = self.enter_error_final(result)
+            nav = self.__dict__.get("_ws98_nav")
+            if nav is not None:
+                result = self.unrequested_blank_final(result, nav[0], nav[1])
         return result
 
     async def _manual_site_refusal(self, action: ActionType, params: Dict[str, Any],
@@ -5042,6 +5092,12 @@ class ActionDispatcher:
     def _enter_reset(self) -> None:
         """dispatch 입구: 앞 액션의 Enter 마감·리스너·노드·after_enter 를 비운다."""
         self._enter_close()
+        owner = CALL_OWNER.get()
+        if owner is not None:
+            # WS-98: 같은 호출의 다음 dispatch — 지금 판정 대상은 비운다(리스너 떼기는 소유 호출의 finally)
+            for key in ("watch", "nav", "create"):
+                owner.pop(key, None)
+        self._ws98_nav = None
         self.last_input_deadline = None
         self._enter_node = None
         self._key_enter = None
@@ -5084,6 +5140,81 @@ class ActionDispatcher:
         finally:
             self._enter_close()
 
+    def enter_error_final(self, result: ActionResult, watch: Any = None) -> ActionResult:
+        """WS-98 (#257): Enter(type_text press_enter·개행, press_key Enter) 성공 결과의 **동기** 최종 판정(왕복 0).
+
+        그 Enter 뒤 대상 탭 주 프레임 문서 요청이 실패했거나(ERR_ABORTED 제외) 지금 주 프레임이 브라우저 오류 문서면, 기존
+        navigate 의 이동 실패 모양(E_NAVIGATE_TIMEOUT + nav_failure + hint)으로 바꾼다 — retry_safe=false(입력은 이미 보냄)·
+        재관찰, 효과 신호(signals·element_id)는 뺀다. 서버가 붙인 신호는 그대로 둔다. 상태 숫자·하위 프레임·다른 탭은 보지 않는다.
+        이미 실패한 결과(기존 E_TIMEOUT 등)는 그대로. watch 를 주지 않으면 이 디스패처의 지금 Enter 리스너."""
+        if watch is None:
+            watch = self.__dict__.get("_enter_watch")
+        if (watch is None or not result.success or result.action not in (ActionType.TYPE_TEXT, ActionType.PRESS_KEY)
+                or not watch.final_failed()):
+            return result
+        try:
+            url = str(watch.page.url or "")
+        except Exception:  # noqa: BLE001 — 닫힌 페이지
+            url = ""
+        cause = watch.errors[-1] if watch.errors else "원인 미상"
+        if _is_error_document(url):
+            exc = RuntimeError(f"이동 후 주 프레임이 브라우저 오류 문서입니다({url}): {cause}")
+        else:
+            exc = RuntimeError(f"이동 실패(주 프레임 문서 요청 실패): {cause}")
+        from actions.nav_failure import attach_nav_failure
+
+        data = {k: v for k, v in result.data.items() if k not in ("signals", "element_id")}
+        if "after_enter" in data:
+            data["after_enter"] = after_enter_view(None, None, watch.document())
+        attach_nav_failure(data, str(exc))
+        failed = self._result(
+            success=False,
+            action=result.action,
+            retry_safe=False,
+            error_code=ErrorCode.NAVIGATE_TIMEOUT,
+            error_message=public_error_text(exc),
+            reobserve_required=True,
+            healed=result.healed,
+        )
+        failed.data = data
+        return failed
+
+    # -- WS-98 (#172): tab_control create 되돌림 ----------------------------------------
+
+    async def _create_rollback(self, txn: Dict[str, Any]) -> None:
+        """이 호출이 만든 새 탭(txn.tab_id)만 닫고 이전 활성 탭·문맥(page·root·tab)으로 — 닫기가 실패해도 복귀(finally)."""
+        core = self.ctx.core
+        prev_active, page, root, tab_id = txn["prev"]
+        try:
+            discard = getattr(core, "discard_new_tab", None)
+            if callable(discard):
+                await discard(txn["tab_id"], prev_active)
+        except Exception:  # noqa: BLE001 — 닫기 실패: 아래에서 문맥만이라도 되돌린다
+            logger.warning("create 되돌림 중 새 탭 닫기 실패", exc_info=True)
+        finally:
+            try:
+                if prev_active and core.get_tab(prev_active) is not None and core.active_tab_id != prev_active:
+                    core.set_active_tab(prev_active)
+            except Exception:  # noqa: BLE001
+                pass
+            self.ctx.page, self.ctx.root_page, self.ctx.tab_id = page, root, tab_id
+
+    def _create_failure(self, failure: ActionResult) -> ActionResult:
+        """되돌린 뒤의 create 실패 결과 — 기존 navigate 이동 실패 모양·data 그대로, retry_safe=false·재관찰(이전 탭 기준 봉투)."""
+        return self._result(success=False, action=ActionType.TAB_CONTROL, retry_safe=False,
+                            error_code=failure.error_code, error_message=failure.error_message,
+                            reobserve_required=True, data=dict(failure.data or {}))
+
+    async def rollback_create(self, failure: ActionResult) -> ActionResult:
+        """서버가 이 호출의 create 결과(새 탭)에서 귀속 프록시 실패를 판정했을 때 — 판정한 실패(failure)를 유지한 채 되돌린다.
+        이 호출이 만든 탭 정보가 없으면 그대로."""
+        owner = CALL_OWNER.get()
+        txn = owner.pop("create", None) if owner is not None else None
+        if txn is None:
+            return failure
+        await self._create_rollback(txn)
+        return self._create_failure(failure)
+
     def take_after_enter(self) -> Optional[Dict[str, Any]]:
         """#246: 이 액션의 after_enter. press_key 는 판독은 키 뒤 마감 안 그대로, 문서 상태만 지금 리스너 기록으로 다시 본다
         (판독이 문서 요청보다 먼저 끝나도 붙이는 시점까지 본 요청은 반영)."""
@@ -5097,14 +5228,22 @@ class ActionDispatcher:
 
     def _enter_close(self) -> None:
         watch, self._enter_watch = self.__dict__.get("_enter_watch"), None
-        if watch is not None:
-            watch.close()
+        if watch is not None and not watch.owned:
+            watch.close()  # WS-98: 호출 소유 리스너는 그 호출(서버 finally)이 뗀다 — 다른 호출의 초기화가 떼지 않는다
 
     def _enter_arm(self) -> None:
-        """F2: Enter 직전(관문 뒤 동기 구간 — await 없음) 메인 프레임 문서 요청 리스너. nav_settle=False 에서만 부른다."""
+        """F2: Enter 직전(관문 뒤 동기 구간 — await 없음) 메인 프레임 문서 요청 리스너.
+
+        WS-98 (#257): nav_settle=True 에서도 건다(마감 없음 — 기다리지 않고 기록만, 최종 판정용). 서버 호출 안이면 그 호출이
+        소유한다(CALL_OWNER)."""
         if self.__dict__.get("_enter_watch") is None:
             watch = _EnterWatch(self._top_page())
             self._enter_watch = watch if watch.active else None
+            owner = CALL_OWNER.get()
+            if owner is not None and self._enter_watch is not None:
+                watch.owned = True
+                owner.setdefault("watches", []).append(watch)
+                owner["watch"] = watch
 
     def _enter_sent(self) -> None:
         """F2: Enter 를 보낸 직후 — 공유 마감(디스패처 사후 판독·서버 차단 판정)을 Enter 뒤부터 잡는다."""
@@ -5119,6 +5258,7 @@ class ActionDispatcher:
         끈다 — 새 문서 커밋까지 막혀(~415ms) '이동을 기다리지 않음'(WS-28)이 깨졌다. nav_settle=True 는 그대로(바이트 동일).
         관문(guard) 바로 뒤에 부른다 — 리스너는 동기라 관문과 키 사이에 await 가 늘지 않는다(WS-64)."""
         if self.ctx.nav_settle:
+            self._enter_arm()  # WS-98 (#257): 기록만(마감 없음·대기 없음) — 최종 판정이 오류 문서·요청 실패를 본다
             await target.press("Enter", timeout=5000)
             return
         self._enter_arm()
@@ -6939,6 +7079,13 @@ class ActionDispatcher:
                     return self._error_document_failure(action, page.url, failed_navs)
             elif _is_error_document(page.url):
                 return self._error_document_failure(action, page.url, failed_navs)
+            if _unrequested_blank(params.get("url"), page.url):
+                # WS-98 (#259): 요청하지 않은 빈 문서로 끝났다 — 모든 성공 합류점(부분 성공 포함) 뒤 마지막 동기 확인.
+                return self._unrequested_blank_failure(action)
+            # WS-98 (#259): 이 navigate 가 **성공으로** 끝났을 때만 그 대상(page)·요청 주소를 남긴다 — 디스패처 끝·public return
+            # 의 최종 blank 판정이 같은 대상을 본다. 실패 결과를 다른 경로가 바꾼 성공(PDF 다운로드 → 문서 결과 등)은 보지 않는다.
+            self._ws98_nav = (params.get("url"), page)
+            _owner_put("nav", self._ws98_nav)
             return self._result(
                 success=True, action=action, retry_safe=True, data={"url": page.url, **data}
             )
@@ -7030,6 +7177,24 @@ class ActionDispatcher:
         cause = failed_navs["errors"][-1] if failed_navs.get("errors") else "원인 미상"
         return self._navigate_failure(
             action, RuntimeError(f"이동 후 주 프레임이 브라우저 오류 문서입니다({url}): {cause}"))
+
+    def _unrequested_blank_failure(self, action: ActionType) -> ActionResult:
+        """WS-98 (#259): 요청하지 않은 about:blank 로 끝난 navigate — 기존 이동 실패 모양(E_NAVIGATE_TIMEOUT, retry_safe=true,
+        nav_failure.kind=other + hint). 문구는 고정(chrome-error 같은 거짓 원인을 쓰지 않는다)."""
+        return self._navigate_failure(action, RuntimeError(UNREQUESTED_BLANK_MESSAGE))
+
+    def unrequested_blank_final(self, result: ActionResult, requested: Any, page: Any) -> ActionResult:
+        """WS-98 (#259): public return 직전 **동기** 확인(왕복 0) — 성공 navigate 인데 그 요청의 대상 탭(page) 최종 주소가 요청하지
+        않은 about:blank 면 기존 이동 실패 모양으로. 닫힌·다른 탭·실패 결과는 그대로."""
+        if not result.success or result.action is not ActionType.NAVIGATE or page is None or _page_closed(page):
+            return result
+        try:
+            url = page.url
+        except Exception:  # noqa: BLE001 — 읽지 못함: 지금 판정 그대로
+            return result
+        if not _unrequested_blank(requested, url):
+            return result
+        return self._unrequested_blank_failure(result.action)
 
     def _selector_syntax_result(self, action: ActionType, code: ErrorCode, selector: Any) -> ActionResult:
         """표준 CSS 선택자 문법 오류 — 못 찾음 계열 코드 + data.selector_error + hint (WS-69 B4)."""
@@ -7303,8 +7468,10 @@ class ActionDispatcher:
             return refused
         enter_tail = key == "Enter" and not self.ctx.nav_settle
         try:
-            if enter_tail:
-                self._enter_arm()  # WS-91 (#246): Enter 뒤 문서 요청 기록(동기 — 판정과 키 사이 await 없음)
+            if key == "Enter":
+                # WS-91 (#246): Enter 뒤 문서 요청 기록(동기 — 판정과 키 사이 await 없음). WS-98 (#257): nav_settle=True 도
+                # 기록만 한다(마감 없음 — 최종 판정용).
+                self._enter_arm()
             await top.keyboard.press(key)
         except Exception as exc:  # noqa: BLE001
             if watch is not None:
@@ -7354,7 +7521,8 @@ class ActionDispatcher:
                 # WS-91 (#246): Enter 뒤 상태 — 문서 상태는 지금(nav_settle=True 의 이동 대기 결과)·리스너(False)로.
                 nav = self._nav_info
                 enter = (node, "navigated" if nav.get("nav_committed") else
-                         "navigating" if nav.get("nav_timed_out") else "same", self.__dict__.get("_enter_watch"))
+                         "navigating" if nav.get("nav_timed_out") else "same",
+                         self.__dict__.get("_enter_watch") if enter_tail else None)  # WS-98: True 는 기존처럼 리스너 없이
             task = asyncio.ensure_future(self._key_plain_after(top, pending, iso_pending, node.k, deadline, enter))
             defer = KEY_AFTER_DEFER.get()
             if defer is not None:
@@ -7720,12 +7888,22 @@ class ActionDispatcher:
                 refused = self._refuse_redacted_url(action, params.get("url"))
                 if refused is not None:
                     return refused
+                # WS-98 (#172): 이전 활성 탭·문맥(page·root·tab)을 잡는다 — 이 호출이 만든 새 탭만 소유하고, 실패면 되돌린다.
+                # (이동 예외는 core.new_tab 이 그 탭을 닫고 이전 활성으로 되돌린 뒤 낸다 — 문맥은 아직 바꾸지 않았다.)
+                prev = (core.active_tab_id, self.ctx.page, self.ctx.root_page, self.ctx.tab_id)
                 tab = await core.new_tab(
                     core.active_profile, url=params.get("url")
                 )
+                if params.get("url") and _is_error_document(tab.page.url):
+                    # 예외 없이 오류 문서로 끝났다 — 실패 종류를 새 탭에서 먼저 정한 뒤 되돌린다.
+                    failure = self._error_document_failure(action, tab.page.url, {})
+                    await self._create_rollback({"tab_id": tab.tab_id, "prev": prev})
+                    return self._create_failure(failure)
                 # 새 탭이 활성 대상이 되도록 디스패처 컨텍스트를 갱신한다.
                 self._set_active_page(tab.page, tab.tab_id)
                 self.ctx.engine.bump_epoch("tab_new")
+                if params.get("url"):
+                    _owner_put("create", {"tab_id": tab.tab_id, "prev": prev})
                 return self._result(
                     success=True,
                     action=action,

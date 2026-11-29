@@ -873,6 +873,10 @@ class SignalsMixin:
             if not (result.error_code is ErrorCode.NAVIGATE_TIMEOUT
                     or (result.error_code is ErrorCode.INVALID_URL and code == "egress_blocked")):
                 return result
+        elif action in (ActionType.TYPE_TEXT, ActionType.PRESS_KEY, ActionType.TAB_CONTROL) and (
+                result.error_code is ErrorCode.NAVIGATE_TIMEOUT and ("nav_failure" in result.data or code)):
+            # WS-98 (#257·#172): Enter·create 가 새로 받은 이동 실패(E_NAVIGATE_TIMEOUT — 이 판정으로만 생긴다)도 navigate 와 같게.
+            pass
         elif not (action is ActionType.TAB_CONTROL and str(params.get("command", "")).lower() == "create"
                   and "nav_failure" in result.data):
             return result
@@ -935,8 +939,33 @@ class SignalsMixin:
                 f"이동 실패: {info['code']}: {info['host']}",
                 data={"egress": info, "url": getattr(page, "url", "")},
             )
+        if result.success and self._ws98_navigation_owned(action, params):
+            # WS-98 (#257·#172): 이 호출의 Enter·create(url) 가 연 대상 탭 주 문서가 귀속 프록시 502 — navigate 와 같은 판정·
+            # 모양(E_NAVIGATE_TIMEOUT + egress·url, nav_failure 는 _attach_nav_failure). 입력·탭 생성은 이미 일어났다:
+            # retry_safe=false·재관찰. create 는 부른 쪽이 이 판정을 유지한 채 새 탭을 되돌린다.
+            failed = self._error_result(
+                action,
+                ErrorCode.NAVIGATE_TIMEOUT,
+                f"이동 실패: {info['code']}: {info['host']}",
+                data={"egress": info, "url": getattr(page, "url", "")},
+            )
+            failed.retry_safe = False
+            failed.reobserve_required = True
+            return failed
         result.data["egress"] = info
         return result
+
+    def _ws98_navigation_owned(self, action: ActionType, params: Dict[str, Any]) -> bool:
+        """WS-98: 이 호출이 소유한 문서 이동인가 — Enter(리스너를 건 type_text·press_key) 또는 url 을 준 create(새 탭 소유)."""
+        from actions.dispatcher import CALL_OWNER
+
+        owner = CALL_OWNER.get()
+        if owner is None:
+            return False
+        if action in (ActionType.TYPE_TEXT, ActionType.PRESS_KEY):
+            return owner.get("watch") is not None
+        return (action is ActionType.TAB_CONTROL and str(params.get("command", "")).lower() in ("create", "new")
+                and "create" in owner)
 
     async def _isolated_challenge(self, page: Any, judge_status: Optional[int]) -> Any:
         """WS-85 (#171): 최상위 문서 격리 world 의 challenge 판정(같은 프로브·classify). 판정 page 가 디스패처의 최상위

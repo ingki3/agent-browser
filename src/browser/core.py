@@ -739,11 +739,32 @@ class BrowserCore:
         assert tab is not None
         # WS-57: 'page' 이벤트가 먼저 (기본 작업 공간으로) 등록했어도 부른 쪽 작업 공간의 탭이다.
         tab.workspace = current_workspace()
+        prev_active = self._active_tab_id  # WS-98 (#172): 이 작업 공간의 이전 활성 탭(이동 실패 시 되돌릴 곳)
         self._active_tab_id = tab.tab_id
 
         if url:
-            await page.goto(url, wait_until="domcontentloaded")
+            try:
+                await page.goto(url, wait_until="domcontentloaded")
+            except Exception:
+                # WS-98 (#172): 이 호출이 만든 그 탭만 정리하고 이전 활성으로 되돌린 뒤 기존 예외를 그대로 낸다.
+                await self.discard_new_tab(tab.tab_id, prev_active)
+                raise
         return tab
+
+    async def discard_new_tab(self, tab_id: str, prev_active: Optional[str]) -> None:
+        """WS-98 (#172): 실패한 새 탭 되돌림 — 그 탭(tab_id)만 닫고 이전 활성 탭으로. 닫기가 실패해도 활성은 이전으로(finally).
+
+        되돌릴 이전 탭이 없거나 이미 사라졌으면 닫지 않는다(작업 공간의 마지막 탭을 닫아 브라우저가 꺼지지 않게 — 기존 동작).
+        """
+        prev = self.get_tab(prev_active) if prev_active and prev_active != tab_id else None
+        try:
+            if prev is not None and self.get_tab(tab_id) is not None:
+                await self.close_tab(tab_id)
+        except Exception:  # noqa: BLE001 — 닫기 실패: 목록에서는 이미 뺐다(close_tab 이 먼저 잊는다), 활성만 되돌린다
+            logger.warning("실패한 새 탭 닫기 실패: %s", tab_id, exc_info=True)
+        finally:
+            if prev is not None and self.get_tab(prev.tab_id) is not None:
+                self._active_tab_id = prev.tab_id
 
     async def get_active_page(self, tab_id: Optional[str] = None) -> Any:
         """활성 탭(또는 지정 탭)의 Page를 반환한다 (BrowserCoreProtocol)."""
