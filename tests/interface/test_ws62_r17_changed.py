@@ -3,9 +3,10 @@
 R13~R16 은 changed/before/after 의 원문 조각에서 네 번 연속 새 형태의 비밀·PII 가 나왔다(전화·이메일·계좌·전각/Nl/결합·
 줄/요소 경계로 나뉜 Cookie/Bearer·민감 키). R17 의 구조 단정: GROUP_CHANGED 응답의 MCP 공개 봉투 전체 JSON 에 옛·지금 지문의
 **어떤 부분 문자열(길이 ≥2, 공백 없음 — 원문과 그 NFKC 둘 다)도** 나타나지 않는다. 허용 목록은 페이지와 무관한 고정 글자뿐이다:
-종류 어휘·표식·안내 틀·오류 문구 틀, 그리고 봉투의 data/error_message 밖 칸(주소·탭·epoch 등)과 data 의 키 이름·숫자 값.
+종류 어휘·표식·안내 틀·오류 문구 틀·키 이름(이 파일의 literal), 형식 검사를 통과한 구조 칸(주소·탭)과 숫자 값.
 
-오라클은 제품 코드를 쓰지 않는다(고정 어휘·틀 상수만 읽는다). 모든 값은 합성값이다.
+WS-98 (#167): 오라클은 제품 코드를 쓰지 않는다 — 어휘·틀·키 집합·필드 형식을 이 파일에 literal 로 둔다(예전에는 실제
+봉투의 data/error_message 밖 값과 data 키를 통째로 허용해 current_url·tab_id·data 키 주입을 놓쳤다). 모든 값은 합성값이다.
 """
 
 from __future__ import annotations
@@ -65,31 +66,57 @@ def _substrings(pins: Tuple[Any, ...]) -> Set[str]:
     return subs
 
 
-def _fixed_corpus(env: Dict[str, Any]) -> str:
-    """허용 목록: 페이지와 무관한 고정 글자 — 종류 어휘·표식·안내 틀·오류 틀 + data/error_message 밖 봉투 칸 + data 키·숫자."""
-    from actions.group_changed import HINT_TEMPLATE, KINDS, MARK_CHANGED, MARK_SAME
+# WS-98 (#167, 리뷰 ④ 오라클 감도 공백): 허용 목록은 **이 파일의 literal 어휘·키 집합·필드별 형식**뿐이다. 예전 오라클은
+# 실제 봉투의 data/error_message 밖 값·data 키 이름을 통째로 허용해 current_url·tab_id·임의 data 키에 넣은 원문을 놓쳤다
+# (리뷰 extra old_oracle:*). 제품 상수(KINDS·HINT_TEMPLATE·표식)를 읽지 않는다 — 제품이 어휘를 바꾸면 여기서 실패한다.
+KINDS_L = ("number", "text", "order", "added", "removed", "unknown")
+MARKS_L = ("(바뀜)", "(같음)")
+HINT_L = ("관찰 뒤 이 버튼이 속한 화면 부분이 바뀌어(종류: {kinds} — data.group_changed.changed.kinds) "
+          "누르지 않았습니다 — observe_page 로 다시 관찰한 뒤 같은 버튼을 새 id 로 누르세요.")
+#: 봉투 키(계약 필드 이름) — 거부 봉투에 나올 수 있는 것만.
+ENVELOPE_KEYS_L = frozenset({"success", "action", "current_url", "snapshot_epoch", "tab_id", "healed",
+                             "reobserve_required", "retry_safe", "error_code", "error_message", "data"})
+ENVELOPE_REQUIRED_L = frozenset({"success", "action", "current_url", "snapshot_epoch", "tab_id", "error_code",
+                                 "error_message", "data"})
+#: data 키 — 거부 자체(group_changed·hint) + 서버 꼬리가 붙이는 고정 키(값 형식은 아래에서 따로 본다).
+DATA_KEYS_L = frozenset({"group_changed", "hint", "latency_ms", "challenge", "last_http_status"})
+GROUP_KEYS_L = frozenset({"before", "after", "changed"})
+_URL_RE = re.compile(r"^(?:about:blank|http://127\.0\.0\.1:\d{2,5}/)$")
+_TAB_RE = re.compile(r"^(?:t0|tab-\d{1,3})$")
 
-    parts = [*KINDS, MARK_CHANGED, MARK_SAME, HINT_TEMPLATE, ERR_PREFIX,
-             json.dumps({k: v for k, v in env.items() if k not in ("data", "error_message")}, ensure_ascii=False),
-             json.dumps(list(env), ensure_ascii=False)]  # 봉투 키 이름(data·error_message 포함)
+
+def _fixed_corpus(env: Dict[str, Any]) -> str:
+    """허용 목록: literal 어휘·표식·안내 틀·오류 틀·키 이름 + **형식이 맞은** 구조 칸 값(주소·탭) + 숫자 값.
+
+    구조 칸 값은 형식 검사(_URL_RE·_TAB_RE)를 통과했을 때만 넣는다 — 형식이 페이지 글자를 담을 수 없게 좁다(포트 숫자뿐).
+    """
+    parts = [*KINDS_L, *MARKS_L, HINT_L, ERR_PREFIX, "click", "E_TOCTOU_MISMATCH",
+             *(json.dumps(k) for k in ENVELOPE_KEYS_L | DATA_KEYS_L | GROUP_KEYS_L | {"kinds"})]
+    # JSON 문법 조각('{"'·'":'·'"}' …) — literal 키 집합만으로 만든 뼈대(관측 봉투의 키를 쓰지 않는다).
+    for keys in (ENVELOPE_KEYS_L, DATA_KEYS_L, GROUP_KEYS_L, {"kinds"}):
+        for filler in ("", 0, [""], {"": ""}):
+            parts.append(json.dumps(dict.fromkeys(sorted(keys), filler), ensure_ascii=False))
+    if isinstance(env.get("current_url"), str) and _URL_RE.match(env["current_url"]):
+        parts.append(env["current_url"])
+    if isinstance(env.get("tab_id"), str) and _TAB_RE.match(env["tab_id"]):
+        parts.append(env["tab_id"])
 
     def walk(x: Any) -> None:
         if isinstance(x, dict):
-            for k, v in x.items():
-                parts.append(json.dumps(k, ensure_ascii=False))
+            for v in x.values():
                 walk(v)
         elif isinstance(x, list):
             for v in x:
                 walk(v)
         elif not isinstance(x, str):
-            parts.append(json.dumps(x))
+            parts.append(json.dumps(x))  # 숫자·bool·null 만(문자열은 허용 목록에 넣지 않는다)
 
-    walk(env.get("data"))
+    walk(env)
     return "\n".join(parts)
 
 
 def leaks(env: Dict[str, Any], *pins: Any) -> List[str]:
-    """봉투 전체 JSON 에 나타난 지문 부분 문자열 중 허용 목록 밖인 것."""
+    """봉투 전체 JSON(키·값, 원문과 NFKC)에 나타난 지문 부분 문자열 중 literal 허용 목록 밖인 것."""
     blob = json.dumps(env, ensure_ascii=False)
     blob_nfkc = unicodedata.normalize("NFKC", blob)
     fixed = _fixed_corpus(env)
@@ -97,21 +124,46 @@ def leaks(env: Dict[str, Any], *pins: Any) -> List[str]:
 
 
 def check_shape(env: Dict[str, Any]) -> List[str]:
-    """data.group_changed·hint 의 문자열 값은 고정 어휘·표식·틀에서만."""
-    from actions.group_changed import HINT_TEMPLATE, KINDS, MARK_CHANGED, MARK_SAME
-
-    gc, bad = env["data"]["group_changed"], []
-    if set(gc) != {"before", "after", "changed"} or set(gc["changed"]) != {"kinds"}:
-        bad.append(f"keys {sorted(gc)} {sorted(gc.get('changed') or {})}")
-    kinds = gc.get("changed", {}).get("kinds")
-    if not kinds or not isinstance(kinds, list) or any(k not in KINDS for k in kinds):
+    """봉투 전체의 키 집합·필드별 형식 — 문자열 값은 literal 어휘·표식·틀·형식에서만(독립 오라클)."""
+    bad: List[str] = []
+    keys = set(env)
+    if not keys <= ENVELOPE_KEYS_L or not ENVELOPE_REQUIRED_L <= keys:
+        bad.append(f"envelope keys {sorted(keys ^ ENVELOPE_KEYS_L)}")
+    if env.get("success") is not False or env.get("action") != "click" or env.get("error_code") != "E_TOCTOU_MISMATCH":
+        bad.append("envelope literal")
+    if not (isinstance(env.get("current_url"), str) and _URL_RE.match(env["current_url"])):
+        bad.append(f"current_url {env.get('current_url')!r}")
+    if not (isinstance(env.get("tab_id"), str) and _TAB_RE.match(env["tab_id"])):
+        bad.append(f"tab_id {env.get('tab_id')!r}")
+    for k in ("snapshot_epoch",):
+        if type(env.get(k)) is not int:
+            bad.append(k)
+    for k in ("healed", "reobserve_required", "retry_safe"):
+        if k in env and type(env[k]) is not bool:
+            bad.append(k)
+    data = env.get("data") if isinstance(env.get("data"), dict) else {}
+    if not set(data) <= DATA_KEYS_L or not {"group_changed", "hint"} <= set(data):
+        bad.append(f"data keys {sorted(set(data) - DATA_KEYS_L)}")
+    if "latency_ms" in data and type(data["latency_ms"]) not in (int, float):
+        bad.append("latency_ms")
+    if "challenge" in data and data["challenge"] is not None:
+        bad.append("challenge")
+    if "last_http_status" in data and type(data["last_http_status"]) is not int:
+        bad.append("last_http_status")
+    gc = data.get("group_changed") if isinstance(data.get("group_changed"), dict) else {}
+    changed = gc.get("changed") if isinstance(gc.get("changed"), dict) else {}
+    if set(gc) != GROUP_KEYS_L or set(changed) != {"kinds"}:
+        bad.append(f"keys {sorted(gc)} {sorted(changed)}")
+    kinds = changed.get("kinds")
+    if not kinds or not isinstance(kinds, list) or any(k not in KINDS_L for k in kinds) or len(set(kinds)) != len(kinds):
         bad.append(f"kinds {kinds!r}")
     for side in ("before", "after"):
-        if gc.get(side) not in (MARK_CHANGED, MARK_SAME, None):
+        if gc.get(side) not in (*MARKS_L, None):
             bad.append(f"{side} {gc.get(side)!r}")
-    if kinds and env["data"].get("hint") != HINT_TEMPLATE.format(kinds=", ".join(kinds)):
+    hint = HINT_L.format(kinds=", ".join(kinds)) if isinstance(kinds, list) and all(isinstance(k, str) for k in kinds) else None
+    if hint is None or data.get("hint") != hint:
         bad.append("hint")
-    if env.get("error_message") != ERR_PREFIX + str(env["data"].get("hint")):
+    if env.get("error_message") != ERR_PREFIX + str(data.get("hint")):
         bad.append("error_message")
     return bad
 
@@ -388,6 +440,66 @@ def test_injection_raw_before_after_is_detected(monkeypatch):
     assert caught == 200, caught
     old, new = (_pin(["Cookie:", f"session={SECRET} " + w], ["i:선택"]) for w in ("이전", "이후"))
     assert any(SECRET in s for s in leaks(_direct_env(old, new), old, new))
+
+
+def _inject(env: Dict[str, Any], sink: str, word: str) -> Dict[str, Any]:
+    e = json.loads(json.dumps(env, ensure_ascii=False))
+    if sink == "data_key":
+        e["data"][word] = "fixed"
+    elif sink == "approval_detail":
+        e["data"]["approval"] = {"via": "elicitation", "reason": "target_changed", "detail": word}
+    elif sink == "error_message":
+        e["error_message"] = e["error_message"].replace("치유하지 않음", "치유하지 않음 " + word)
+    elif sink == "rogue_kind":
+        # 안내·오류 문구도 그 kind 로 맞춘다 — 다른 칸 불일치가 아니라 어휘 검사 자체가 잡아야 한다.
+        kinds = e["data"]["group_changed"]["changed"]["kinds"]
+        kinds.append(word)
+        e["data"]["hint"] = HINT_L.format(kinds=", ".join(kinds))
+        e["error_message"] = ERR_PREFIX + e["data"]["hint"]
+    else:
+        e[sink] = word if sink != "current_url" else "http://127.0.0.1:8080/" + word
+    return e
+
+
+@pytest.mark.parametrize("sink", ["current_url", "tab_id", "data_key", "approval_detail", "error_message", "rogue_kind"])
+def test_oracle_detects_fingerprint_in_any_sink(sink):
+    """WS-98 (#167): 봉투 메타·data 키·approval.detail·오류 문구·새 kind 에 지문 조각을 넣으면 leaks 와 check_shape 가 각각
+    잡는다(예전 오라클은 current_url·tab_id·data 키 셋 다 leaks=[]·shape=[] — 리뷰 extra old_oracle:*)."""
+    a = _pin(["FloralCanaryBefore"], ["i:Pick"])
+    b = _pin(["FloralCanaryAfter"], ["i:Pick"])
+    base = _direct_env(a, b)
+    assert check_shape(base) == [] and leaks(base, a, b) == []
+    e = _inject(base, sink, "FloralCanaryBefore")
+    assert leaks(e, a, b), (sink, e)
+    assert check_shape(e), (sink, e)
+
+
+@pytest.mark.parametrize("sink", ["data_key", "approval_detail", "rogue_kind", "tab_id"])
+def test_oracle_rejects_non_vocabulary_strings(sink):
+    """지문 조각이 아닌 새 글자(rogue 어휘·임의 키)도 형식 오라클이 막는다 — '관측값 통째 허용'이 아니다."""
+    a, b = _pin(["가"], ["i:Pick"]), _pin(["나"], ["i:Pick"])
+    assert check_shape(_inject(_direct_env(a, b), sink, "colour")), sink
+
+
+def test_oracle_vocabulary_matches_product_literal():
+    """literal 어휘가 제품의 실제 출력과 같다(제품이 어휘를 넓히면 여기서 실패 — 오라클을 제품에서 읽지 않는다)."""
+    from actions.group_changed import HINT_TEMPLATE, KINDS, MARK_CHANGED, MARK_SAME
+
+    assert tuple(KINDS) == KINDS_L and (MARK_CHANGED, MARK_SAME) == MARKS_L and HINT_TEMPLATE == HINT_L
+
+
+def test_injection_raw_fragment_in_metadata_is_detected(monkeypatch):
+    """제품 주입 사보타주: refusal_data 가 표식 대신 원문을 current_url·tab_id 처럼 바깥 칸으로 흘려도(직접 조립) 잡힌다."""
+    from interface.server_envelope import envelope_dict
+
+    caught = 0
+    for _k, o, n in RANDOM[:200]:
+        env = _direct_env(o, n)
+        for sink in ("current_url", "tab_id", "data_key"):
+            word = _first_word(n)
+            caught += bool(leaks(_inject(env, sink, word), o, n))
+    assert caught == 600, caught
+    assert envelope_dict  # noqa: B018 — 봉투 경로는 _direct_env 가 이미 거친다
 
 
 # ------------------------------------------------------------------ 실제 DOM → MCP call_tool → 공개 봉투(검증 재현 전부)
