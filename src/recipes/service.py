@@ -117,6 +117,9 @@ class _Slot:
         self.args = args
 
 
+_NOT_DRAINING = object()
+
+
 class RecipeService:
     def __init__(self, server: Any) -> None:
         self.server = server
@@ -124,6 +127,9 @@ class RecipeService:
         self.segment = Segment()
         #: WS-98 R1: 실행 순서 자리 대기열 — 비어 있으면(미룬 기록 없음) 기록은 기존처럼 즉시.
         self._order: Deque[_Slot] = deque()
+        #: WS-98 R2: 대기열을 비우는 동안 자동 저장 안내를 받을 결과 — 지금 자리를 확정하는(아직 반환하지 않은) 호출의 결과.
+        #: _NOT_DRAINING 이면 기존처럼 기록한 그 결과에 붙인다.
+        self._notice_to: Any = _NOT_DRAINING
         #: 자동 저장 기록 비용(초) — 지연 측정용(최근 값만).
         self.autosave_cost: List[float] = []
         self.running = False
@@ -187,18 +193,23 @@ class RecipeService:
             action, params, pre, used_approval, sensitive = slot.args
             slot.fn = lambda: self._record(action, params, pre, result, used_approval, sensitive)
         slot.ready = True
-        self._drain()
+        self._drain(result)
 
-    def _drain(self) -> None:
+    def _drain(self, live: Any) -> None:
+        # R2: 줄 선 뒤 자리의 결과는 이미 반환됐다 — 이 동안 저장 안내는 아직 반환하지 않은 live(지금 확정하는 호출)에만.
         error: Optional[BaseException] = None
-        while self._order and self._order[0].ready:
-            slot = self._order.popleft()
-            if slot.fn is None:
-                continue
-            try:
-                slot.fn()
-            except Exception as exc:  # noqa: BLE001 - 뒤 자리도 마저 실행하고 첫 예외를 그대로 올린다
-                error = error or exc
+        outer, self._notice_to = self._notice_to, live
+        try:
+            while self._order and self._order[0].ready:
+                slot = self._order.popleft()
+                if slot.fn is None:
+                    continue
+                try:
+                    slot.fn()
+                except Exception as exc:  # noqa: BLE001 - 뒤 자리도 마저 실행하고 첫 예외를 그대로 올린다
+                    error = error or exc
+        finally:
+            self._notice_to = outer
         if error is not None:
             raise error
 
@@ -340,6 +351,12 @@ class RecipeService:
         seg.rid = out["id"]
         seg.owned = not out["merged"]
         if not seg.announced:
+            if self._notice_to is not _NOT_DRAINING:
+                # WS-98 R2: 대기열을 비우는 중 — 반환된 결과는 바꾸지 않고 아직 반환하지 않은 응답(지금 확정하는 호출, 최종
+                # 실패여도)에 싣는다. 그런 응답이 없으면(판정 전 예외·취소로 끝남) 알리지 않은 채로 두어 이 구간의 다음 저장이 알린다.
+                result = self._notice_to
+                if result is None:
+                    return
             seg.announced = True
             data = getattr(result, "data", None)
             if isinstance(data, dict):
