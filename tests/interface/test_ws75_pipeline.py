@@ -206,7 +206,7 @@ def _big_observe(chars: int) -> Dict[str, Any]:
 
 def _perf_child() -> Dict[str, Any]:
     """#288: 값 4개·~200KB 의 four − empty 를 새 격리 worker(ws75_perf_worker.py)에서 잰다 — 원래와 같은 순서·표본 수·
-    입력이고, 각 표본에서 실행 대기(run-queue) 시간만 뺀다(러너 부하로 CPU 를 기다린 시간은 제품 비용이 아니다)."""
+    입력·벽시계이고, 러너 부하의 몫만 걷어낸다(macOS: 측정 스레드 상호작용 QoS, Linux: 실행 대기 차감)."""
     import os
     import subprocess
     from pathlib import Path
@@ -228,7 +228,7 @@ async def test_perf_empty_registry_and_four_values_200kb():
         public_url.content_view(data)
     empty_view_ms = (time.perf_counter() - t0) * 1000 / 50
     assert empty_view_ms < 1.0, empty_view_ms  # 비었을 때: 가림 없이 얕은 구조만(내용은 공유)
-    # #288: 부하 러너에서 벽시계 차가 부풀었다(10/20). 새 격리 자식에서 실행 대기를 뺀 시간으로 재고, 위반하면 새 자식으로
+    # #288: 부하 러너에서 벽시계 차가 부풀었다(10/20). 새 격리 자식에서 부하의 몫을 걷어내고 재며, 위반하면 새 자식으로
     # 최대 3번 다시 잰다(WS-66/70). 자식마다 원래 순서(등록 직후 5회)라 처음 등록 비용·매회 비용 회귀는 매번 보인다.
     attempts = []
     for _ in range(3):
