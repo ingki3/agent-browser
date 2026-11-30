@@ -15,8 +15,9 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import deque
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Deque, Dict, List, Optional
 
 from recipes import keys
 from recipes.recorder import NEUTRAL, Segment, Trajectory, entry_origin, make_entry
@@ -105,11 +106,30 @@ class ServerHost:
         return out
 
 
+class _Slot:
+    """WS-98 R1: 궤적 기록의 실행 순서 자리 — 직렬화 구간 안에서 받고, 채워지면(ready) 앞 자리가 모두 채워진 뒤 순서대로 실행."""
+
+    __slots__ = ("fn", "ready", "args")
+
+    def __init__(self, fn: Optional[Callable[[], None]] = None, ready: bool = False, args: Any = None) -> None:
+        self.fn = fn
+        self.ready = ready
+        self.args = args
+
+
+_NOT_DRAINING = object()
+
+
 class RecipeService:
     def __init__(self, server: Any) -> None:
         self.server = server
         self.trajectory = Trajectory()
         self.segment = Segment()
+        #: WS-98 R1: 실행 순서 자리 대기열 — 비어 있으면(미룬 기록 없음) 기록은 기존처럼 즉시.
+        self._order: Deque[_Slot] = deque()
+        #: WS-98 R2: 대기열을 비우는 동안 자동 저장 안내를 받을 결과 — 지금 자리를 확정하는(아직 반환하지 않은) 호출의 결과.
+        #: _NOT_DRAINING 이면 기존처럼 기록한 그 결과에 붙인다.
+        self._notice_to: Any = _NOT_DRAINING
         #: 자동 저장 기록 비용(초) — 지연 측정용(최근 값만).
         self.autosave_cost: List[float] = []
         self.running = False
@@ -139,8 +159,62 @@ class RecipeService:
     # -- 기록 ---------------------------------------------------------------
 
     def reset(self, why: str) -> None:
+        self._ordered(lambda: self._reset_now(why))
+
+    def _reset_now(self, why: str) -> None:
         self.trajectory.reset(why)
         self._end_segment()
+
+    # -- WS-98 R1: 실행 순서 자리 ---------------------------------------------
+    # Enter·navigate 의 성공 기록은 public return 직전 최종 판정 뒤에 확정된다(직렬화 밖). 그 사이 같은 작업 공간의 뒤 호출이
+    # 먼저 기록되면 궤적이 실행 순서와 뒤집힌다 — 미룬 기록은 직렬화 구간 안(실행 순서)에서 자리를 받고, 그 뒤의 기록·끊기는
+    # 앞 자리가 채워질 때까지 그 순서대로 줄을 선다. 락·await 없음(동기) — 관찰 재진입 교착 없음.
+
+    def _ordered(self, fn: Callable[[], None]) -> None:
+        if not self._order:
+            fn()  # 미룬 기록 없음 — 기존과 같다
+            return
+        self._order.append(_Slot(fn, True))
+
+    def reserve_post(self, action: Any, params: Dict[str, Any], pre: Optional[Dict[str, Any]],
+                     used_approval: bool) -> Optional[_Slot]:
+        """post 를 최종 결과로 미룬다 — 지금(실행 순서) 자리를 받는다. 기록하지 않을 호출이면 None(기존 post 의 조기 반환과 같다)."""
+        if self.running or action.value in NEUTRAL or pre is None:
+            return None
+        slot = _Slot(args=(action, params, pre, used_approval, self._key_sensitive(action)))
+        self._order.append(slot)
+        return slot
+
+    def settle_post(self, slot: _Slot, result: Any) -> None:
+        """미룬 자리를 최종 결과로 채운다(실패면 기존 post 처럼 궤적을 끊는다). result=None 이면 제외(판정 전에 끝난 호출)."""
+        if slot.ready:
+            return
+        if result is not None:
+            action, params, pre, used_approval, sensitive = slot.args
+            slot.fn = lambda: self._record(action, params, pre, result, used_approval, sensitive)
+        slot.ready = True
+        self._drain(result)
+
+    def _drain(self, live: Any) -> None:
+        # R2: 줄 선 뒤 자리의 결과는 이미 반환됐다 — 이 동안 저장 안내는 아직 반환하지 않은 live(지금 확정하는 호출)에만.
+        error: Optional[BaseException] = None
+        outer, self._notice_to = self._notice_to, live
+        try:
+            while self._order and self._order[0].ready:
+                slot = self._order.popleft()
+                if slot.fn is None:
+                    continue
+                try:
+                    slot.fn()
+                except Exception as exc:  # noqa: BLE001 - 뒤 자리도 마저 실행하고 첫 예외를 그대로 올린다
+                    error = error or exc
+        finally:
+            self._notice_to = outer
+        if error is not None:
+            raise error
+
+    def _key_sensitive(self, action: Any) -> bool:
+        return action.value == "press_key" and bool(getattr(self.server._dispatcher, "last_key_sensitive", False))
 
     async def pre(self, action: Any, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """액션 직전 기록 스냅숏. 기록하지 않는 동작이면 None(필요하면 궤적을 끊는다)."""
@@ -180,11 +254,16 @@ class RecipeService:
              used_approval: bool) -> None:
         if self.running or action.value in NEUTRAL or pre is None:
             return
+        sensitive = self._key_sensitive(action)
+        self._ordered(lambda: self._record(action, params, pre, result, used_approval, sensitive))
+
+    def _record(self, action: Any, params: Dict[str, Any], pre: Dict[str, Any], result: Any, used_approval: bool,
+                sensitive: bool) -> None:
         if used_approval:
-            self.reset("approval_replay")
+            self._reset_now("approval_replay")
             return
         if not result.success or result.healed:
-            self.reset("failed" if not result.success else "healed")
+            self._reset_now("failed" if not result.success else "healed")
             return
         data = result.data or {}
         a = action.value
@@ -200,13 +279,13 @@ class RecipeService:
         if data.get("egress"):
             # 이동이 egress 에 막혔다 — 오류 페이지 주소가 결과에 늦게 반영되면(click 이 먼저 끝남, CI 실측) nav 가
             # "none" 으로 보여 단계가 궤적에 들어갔다. 막힌 이동은 주소와 무관하게 기록하지 않는다.
-            self.reset("nav_error")
+            self._reset_now("nav_error")
             return
         if a in ELEMENT_ACTIONS and not data.get("signals"):
-            self.reset("no_postcondition")
+            self._reset_now("no_postcondition")
             return
         secret = data.get("secret_resolved") is not None
-        if a == "press_key" and getattr(self.server._dispatcher, "last_key_sensitive", False):
+        if sensitive:
             # WS-78 T1 B1: 민감 칸(키 전·키 뒤 password)으로 간 키는 비밀 단계 — 구간을 끊고(segment stuck) 저장·이름에
             # 그 키 글자를 남기지 않는다. 메모리 궤적에도 키 글자를 싣지 않는다.
             secret = True
@@ -215,7 +294,7 @@ class RecipeService:
         if toggled is not None:
             entry["expect"]["signals"] = []
         if entry["expect"]["nav"] == "error":
-            self.reset("nav_error")  # R1 NB-3: 오류 페이지(차단·실패)로 간 단계는 기록하지 않는다
+            self._reset_now("nav_error")  # R1 NB-3: 오류 페이지(차단·실패)로 간 단계는 기록하지 않는다
             return
         self.trajectory.add(entry)
         self.segment_add(entry, result)
@@ -272,6 +351,12 @@ class RecipeService:
         seg.rid = out["id"]
         seg.owned = not out["merged"]
         if not seg.announced:
+            if self._notice_to is not _NOT_DRAINING:
+                # WS-98 R2: 대기열을 비우는 중 — 반환된 결과는 바꾸지 않고 아직 반환하지 않은 응답(지금 확정하는 호출, 최종
+                # 실패여도)에 싣는다. 그런 응답이 없으면(판정 전 예외·취소로 끝남) 알리지 않은 채로 두어 이 구간의 다음 저장이 알린다.
+                result = self._notice_to
+                if result is None:
+                    return
             seg.announced = True
             data = getattr(result, "data", None)
             if isinstance(data, dict):

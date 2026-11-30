@@ -863,8 +863,34 @@ async def test_r1_confirmed_check_box_leaves_checked_signal_and_recipe_saves(sit
 
 def test_t13_frozen_modules_untouched():
     import subprocess
+    from pathlib import Path
 
     out = subprocess.run(["git", "diff", "--name-only", "origin/dev", "--", "src/perception/sanitizer.py",
-                          "src/perception/engine.py", "src/perception/scorer.py", "src/actions/verification.py",
+                          "src/perception/engine.py", "src/perception/scorer.py",
                           "src/contracts"], capture_output=True, text=True, check=False)
     assert out.returncode == 0 and out.stdout.strip() == "", out.stdout
+    # WS-98 (#167): verification.py 는 GROUP_CHANGED 표시 문장(detail)의 **정확한 줄 목록**만 바뀔 수 있다 — 그 줄을 되돌리면
+    # 기준(origin/dev)과 바이트 동일해야 하고, 목록 밖은 한 글자라도 다르면 실패(판정·탐침·나머지 줄 동결 유지).
+    base = subprocess.run(["git", "show", "origin/dev:src/actions/verification.py"], capture_output=True, text=True,
+                          check=False)
+    assert base.returncode == 0, base.stderr
+    now = (Path(__file__).resolve().parents[2] / "src" / "actions" / "verification.py").read_text(encoding="utf-8")
+    old_import = "from perception.repeated_v1160 import GROUP_CHECK_JS, pin_display\n"
+    new_import = "from perception.repeated_v1160 import GROUP_CHECK_JS\n"
+    old_detail = (
+        "            why = str(group.get(\"why\") or \"확인 실패\")\n"
+        "            if before is not None and now is not None:\n"
+        "                detail = f\"묶음 '{safe_page_text(pin_display(before))}' -> '{safe_page_text(pin_display(now))}'\"\n"
+        "            else:\n"
+        "                detail = f\"묶음 확인 실패({safe_page_text(why)})\"\n")
+    new_detail = (
+        "            # WS-98 (#167, R17 방식): detail 은 바뀐 **종류**만 고정 어휘로 — 지문(pin)·why·예외의 원문·부분 문자열은 싣지\n"
+        "            # 않는다(승인 증표·elicitation·heal_disabled·숨긴 라벨·batch/재생·작업 기록·CLI 가 이 문장을 그대로 옮긴다).\n"
+        "            # 판정(fresh=False·reason)과 내부 비교용 observed_group 은 그대로. 지문이 없거나 판정 실패면 unknown.\n"
+        "            from actions.group_changed import detail_for\n"
+        "\n"
+        "            detail = detail_for(before, now)\n")
+    if now != base.stdout:  # 기준에 이미 들어간 뒤(병합 후)에는 그대로 동일해야 한다
+        assert base.stdout.count(old_import) == 1 and base.stdout.count(old_detail) == 1
+        assert now == base.stdout.replace(old_import, new_import).replace(old_detail, new_detail), \
+            "verification.py 가 허용 줄 목록 밖에서 바뀜"

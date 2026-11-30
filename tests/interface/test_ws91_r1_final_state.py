@@ -206,7 +206,13 @@ async def test_b2_error_navigation_real_20_runs_no_success(srv, probe, kind):
                 assert not at_return.startswith("chrome-error://"), (i, at_return, r.data)
                 successes.append((i, {"url": at_return, "data": r.data}))
             else:
-                assert r.error_code in (ErrorCode.TIMEOUT, ErrorCode.PAGE_CRASHED), (r.error_code, r.error_message)
+                if r.error_code is ErrorCode.NAVIGATE_TIMEOUT:
+                    # WS-98 (#257): 기준에서 성공이던 Enter 가 연 오류 문서(귀속 프록시 502·문서 요청 실패)는 navigate 와 같은
+                    # 실패로 바뀐다 — 새 실패 모양(retry_safe=false·재관찰·nav_failure)만 허용, 기존 실패 코드는 아래 그대로.
+                    assert r.retry_safe is False and r.reobserve_required is True and "nav_failure" in r.data, r.data
+                    assert "signals" not in r.data and "element_id" not in r.data, r.data
+                else:
+                    assert r.error_code in (ErrorCode.TIMEOUT, ErrorCode.PAGE_CRASHED), (r.error_code, r.error_message)
                 if kind != "proxy502":
                     assert "egress" not in r.data, r.data  # 기준과 같다(대상 호스트가 호출 주소 후보에 없음)
                 else:

@@ -127,6 +127,17 @@ def hint_for(kinds: List[str]) -> str:
     return HINT_TEMPLATE.format(kinds=", ".join(k for k in kinds if k in KINDS) or "unknown")
 
 
+#: WS-98 (#167): staleness detail(승인 증표·elicitation·heal_disabled·숨긴 라벨·batch/재생·작업 기록·CLI 로 옮겨지는 문장) 틀 —
+#: {kinds} 자리에 종류 어휘만.
+DETAIL_TEMPLATE = "묶음 구성 바뀜(종류: {kinds})"
+
+
+def detail_for(old_pin: Any, new_pin: Any) -> str:
+    """WS-98 (#167): GROUP_CHANGED 의 detail — 지문(원문)·부분 문자열 없이 바뀐 종류만. 한쪽 지문이 없으면 unknown."""
+    kinds = changed_kinds(old_pin, new_pin) if old_pin is not None and new_pin is not None else ["unknown"]
+    return DETAIL_TEMPLATE.format(kinds=", ".join(k for k in kinds if k in KINDS) or "unknown")
+
+
 def heading_kinds() -> List[str]:
     """WS-82(#157): 패널 표제 첫 조각만 바뀐 거부의 종류 — `text` 하나(KINDS 고정 어휘에서 고른다)."""
     return [k for k in KINDS if k == KINDS[1]]
