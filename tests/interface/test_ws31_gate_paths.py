@@ -198,7 +198,20 @@ async def test_coordinates_descend_same_origin_iframe(site, label, blocked):
     )
     PAGES["/top"] = _HEAD + f"<iframe src=\"/inner\" {_FRAME_STYLE}></iframe>"
     async with BrowserMCPServer() as server:
-        r = await _coord_click(server, site + "/top", 50, 120)
+        # #267: 이 iframe 시험의 준비 전제만 — 프레임 문서의 #ib 가 보이고, 최상위·프레임 hit-test 가 (50,120) 에서
+        # 그 버튼을 가리킬 때까지 상한 대기한다(빈 iframe 문서·배치 전 BODY 를 누르지 않게). 클릭·판정은 그대로다.
+        await _call(server, ActionType.NAVIGATE, {"url": site + "/top"})
+        await _page(server).frame_locator("iframe").locator("#ib").wait_for(state="visible", timeout=5000)
+        await _page(server).wait_for_function("""([x, y]) => {
+            const f = document.querySelector('iframe');
+            const b = f && f.contentDocument && f.contentDocument.querySelector('#ib');
+            if (!b) return false;
+            const r = f.getBoundingClientRect();
+            return document.elementFromPoint(x, y) === f && f.contentDocument.elementFromPoint(x - r.x, y - r.y) === b;
+        }""", arg=[50, 120], timeout=5000)
+        obs = await _call(server, ActionType.OBSERVE_PAGE, {})
+        epoch = obs.data["observation"]["snapshot_epoch"]
+        r = await _call(server, ActionType.CLICK, {"x": 50, "y": 120, "epoch": epoch})
         await _page(server).wait_for_timeout(50)
         pressed = (await _page(server).text_content("#out")) == "눌림"
     if blocked:

@@ -204,14 +204,20 @@ def _big_observe(chars: int) -> Dict[str, Any]:
     return _observe_data(n, lambda i: f"상품 {i} 설명 {vals[i % 4]} " + "가" * (per - 40))
 
 
-async def _best(limit: int, data: Dict[str, Any], runs: int = 5) -> float:
-    best = float("inf")
-    for _ in range(runs):
-        public_url._CONTENT_MEMO = (-1, {})  # 차가운 메모 — 처음 보는 관찰 기준
-        t0 = time.perf_counter()
-        await _route(limit, ActionType.OBSERVE_PAGE, data)
-        best = min(best, time.perf_counter() - t0)
-    return best * 1000
+def _perf_child() -> Dict[str, Any]:
+    """#288: 값 4개·~200KB 의 four − empty 를 새 격리 worker(ws75_perf_worker.py)에서 잰다 — 원래와 같은 순서·표본 수·
+    입력·벽시계이고, 러너 부하의 몫만 걷어낸다(macOS: 측정 스레드 상호작용 QoS, Linux: 실행 대기 차감)."""
+    import os
+    import subprocess
+    from pathlib import Path
+
+    here = Path(__file__).resolve().parent
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(here.parents[1] / "src"), str(here)]))
+    out = subprocess.run([sys.executable, str(here / "ws75_perf_worker.py")], capture_output=True, text=True,
+                         env=env, cwd=str(here.parents[1]), timeout=300)
+    assert out.returncode == 0, out.stderr[-2000:]
+    line = next(x for x in out.stdout.splitlines() if x.startswith("WS99_PERF_CHILD="))
+    return json.loads(line.split("=", 1)[1])
 
 
 async def test_perf_empty_registry_and_four_values_200kb():
@@ -222,10 +228,85 @@ async def test_perf_empty_registry_and_four_values_200kb():
         public_url.content_view(data)
     empty_view_ms = (time.perf_counter() - t0) * 1000 / 50
     assert empty_view_ms < 1.0, empty_view_ms  # 비었을 때: 가림 없이 얕은 구조만(내용은 공유)
-    empty = await _best(20_000, data)
-    secret_registry.register_secret_values(["SYNTHperfA1234", "SYNTHperfB5678", "4k2q"])
-    secret_registry.register_url("http://h/?token=SYNTHperfC9012")
-    four = await _best(20_000, data)
+    # #288: 부하 러너에서 벽시계 차가 부풀었다(10/20). 새 격리 자식에서 부하의 몫을 걷어내고 재며, 위반하면 새 자식으로
+    # 최대 3번 다시 잰다(WS-66/70). 자식마다 원래 순서(등록 직후 5회)라 처음 등록 비용·매회 비용 회귀는 매번 보인다.
+    attempts = []
+    for _ in range(3):
+        attempts.append(_perf_child())
+        if attempts[-1]["four"] - attempts[-1]["empty"] <= 20.0:
+            break
+    empty, four = attempts[-1]["empty"], attempts[-1]["four"]
     print(f"\nWS75 perf: empty {empty:.1f}ms, 4 values {four:.1f}ms (+{four - empty:.1f}ms), "
-          f"empty content_view {empty_view_ms:.3f}ms")
-    assert four - empty <= 20.0, (empty, four)
+          f"empty content_view {empty_view_ms:.3f}ms, clock {attempts[-1]['clock']}, attempts {len(attempts)}")
+    assert four - empty <= 20.0, (empty, four, [(a["empty"], a["four"], a["clock"]) for a in attempts])
+
+
+class _FakeSched:
+    """가짜 스레드 하나의 벽시계·CPU·실행 대기(ns). `queue()` = 그 시점에 실행 대기 inject ms(벽시계만 흐르고 CPU 는 안 흐름)."""
+
+    def __init__(self, inject_ms: float, at: str) -> None:
+        self.now = self.cpu_ns = self.rq = 0
+        self.inject, self.at, self.clock_calls = int(inject_ms * 1e6), at, 0
+
+    def queue(self) -> None:
+        self.now += self.inject
+        self.rq += self.inject
+
+    def clock(self) -> int:  # 'edges': 벽시계 구간 바깥(t0 읽기 직전·t1 읽은 직후)에 대기
+        self.clock_calls += 1
+        if self.at == "edges" and self.clock_calls % 2 == 1:
+            self.queue()
+        value = self.now
+        if self.at == "edges" and self.clock_calls % 2 == 0:
+            self.queue()
+        return value
+
+    def cpu(self) -> int:
+        return self.cpu_ns
+
+    def wait(self) -> int:  # 'reader': 대기 계수를 읽는 중에 대기(검증 반례의 sched_yield 자리)
+        if self.at == "reader":
+            self.queue()
+        return self.rq
+
+
+async def test_ws99_perf_worker_deducts_only_in_window_non_cpu_wait():
+    """#288 R1: Linux 차감은 벽시계 구간 안의 CPU 를 쓰지 않은 시간을 넘지 못한다 — 구간 밖 대기가 실제 비용(잠듦·계산)을
+    지우면 안 된다(검증 P2: t1 뒤·w1 앞 대기 80ms 가 매회 30ms 를 −45.8ms 로 지웠다). 표본값 ∈ [작업 비용, 벽시계]."""
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("ws99_perf_worker_unit", Path(__file__).with_name("ws75_perf_worker.py"))
+    assert spec is not None and spec.loader is not None
+    w = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(w)
+    for at in ("reader", "edges"):
+        for kind in ("sleep", "cpu"):
+            s = _FakeSched(80.0, at)
+
+            async def work() -> None:  # 실제 비용 30ms: 잠듦(CPU 없음) 또는 계산(CPU)
+                s.now += 30_000_000
+                if kind == "cpu":
+                    s.cpu_ns += 30_000_000
+
+            r = await w._timed(work, s.wait, s.clock, s.cpu)
+            assert r["value"] >= 30.0 - 1e-9, (at, kind, r)
+            assert 0.0 <= r["deduct"] <= r["wall"] - r["cpu"] + 1e-9, (at, kind, r)
+    # 계수 이상(구간보다 큰 대기)이어도 CPU 시간 아래로는 빼지 않는다
+    s = _FakeSched(0.0, "none")
+
+    async def burn() -> None:
+        s.now += 30_000_000
+        s.cpu_ns += 25_000_000
+        s.rq += 500_000_000
+
+    r = await w._timed(burn, s.wait, s.clock, s.cpu)
+    assert r["value"] == pytest.approx(25.0) and r["deduct"] == pytest.approx(5.0), r
+    # 대기 계수가 없으면(macOS·기타) 원래 시험과 같은 벽시계 그대로
+    s = _FakeSched(0.0, "none")
+
+    async def plain() -> None:
+        s.now += 30_000_000
+
+    r = await w._timed(plain, None, s.clock, s.cpu)
+    assert r["value"] == pytest.approx(30.0) and r["deduct"] == 0.0, r

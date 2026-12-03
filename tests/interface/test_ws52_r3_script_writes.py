@@ -497,10 +497,17 @@ async def test_d_unidentified_key_change_after_the_tail_is_refused(site, monkeyp
 @pytest.mark.parametrize("change,expected", [("http_only", "known_value_changed"), ("new_name", "new_cookie"),
                                              ("non_js_value", "known_value_changed"), ("js_value", None)])
 async def test_d_boundaries(site, change, expected):
-    site.default_body = page("setTimeout(() => { document.cookie = '_ga_R3=GS1.1; path=/; max-age=9999'; }, 200)")
+    # #274: 고정 setTimeout(200ms) 쓰기는 관측기 설치보다 먼저 올 수 있다(설치 전 쓰기는 장부에 없거나 native).
+    # 관측기(first_retry 의 tail) 설치 뒤 합성 cookie 를 명시적으로 1회 쓰고, 실제 cookie 와 장부 js 표식을 상한 있게
+    # 기다린다. 최종 js 단정과 네 경계 단정은 그대로다.
+    site.default_body = page()
     async with server() as srv:
         await first_retry(srv, site)
-        await settle()
+        await srv._page.evaluate("document.cookie = '_ga_R3=GS1.1; path=/; max-age=9999'")
+        await srv._page.wait_for_function("document.cookie.includes('_ga_R3=GS1.1')", timeout=5000)
+        deadline = time.monotonic() + 5.0
+        while not ledgered(srv, site).get("_ga_R3", {}).get("js") and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
         assert ledgered(srv, site)["_ga_R3"]["js"] is True
         assert (await srv.call_tool("browser_scroll", {"direction": "down"})).success  # tail over
         if change == "http_only":

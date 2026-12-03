@@ -123,6 +123,21 @@ async def _nav(d, url, wait_until="load", timeout_ms=300):
 # -- B1-a: DCL 직후 다른 문서로 이동(무주입) — 커밋 2회라 보수 실패 ---------------------------------
 
 
+async def _diagnostic_ready_state(page) -> str:
+    """#191: 진단용 readyState 판독만 — 제품 결과(r)는 이미 받았고 페이지는 아직 이동 중일 수 있다. 정확한
+    context-destroyed 오류일 때만 최대 5초 다시 읽는다(다른 예외는 바로 실패). navigate·제품 판정은 다시 하지 않는다."""
+    from playwright.async_api import Error as PlaywrightError
+
+    deadline = time.monotonic() + 5.0
+    while True:
+        try:
+            return await page.evaluate("document.readyState")
+        except PlaywrightError as exc:
+            if "Execution context was destroyed" not in str(exc) or time.monotonic() >= deadline:
+                raise
+            await asyncio.sleep(0.01)
+
+
 async def test_dcl_immediate_hop_never_partial_success_unhooked(server):
     """검증 unhooked.py: delay -1·0·1·2 × 3회 = 12회 모두 실패(R1 은 7회 거짓 성공, ready=loading)."""
     from playwright.async_api import async_playwright
@@ -135,7 +150,7 @@ async def test_dcl_immediate_hop_never_partial_success_unhooked(server):
                 for _ in range(3):
                     page = await b.new_page()
                     r, _elapsed = await _nav(_dispatcher(page), f"{server}/first?{delay}", "load", 300)
-                    ready = await page.evaluate("document.readyState")
+                    ready = await _diagnostic_ready_state(page)
                     rows.append((delay, r.success, r.error_code, ready, (r.data or {}).get("load_state")))
                     await page.close()
         finally:
