@@ -381,7 +381,19 @@ async def test_srt_calendar_popup_flow(tmp_path, mock):
         pobs = await _observe(srv)
         _assert_manual(await _call(srv, ActionType.CLICK, element_id=_eid(pobs, "11월 1일"), epoch=_epoch(pobs)),
                        available=True)
-        await human_click(popup, "#d1101")
+        # #291: 날짜를 누르면 팝업이 스스로 닫힌다(window.close) — 보조 함수의 뒤따르는 CDP 가 닫힌 대상에 갈 수 있다.
+        # 이 호출의 정확한 TargetClosedError 만, 팝업이 실제로 닫혔을 때만 받는다(아래 opener 날짜 단정은 그대로).
+        from playwright._impl._errors import TargetClosedError
+
+        try:
+            await human_click(popup, "#d1101")
+        except TargetClosedError:
+            assert popup.is_closed(), "TargetClosedError 인데 팝업이 닫히지 않음"
+        for _ in range(50):
+            if popup.is_closed():
+                break
+            await asyncio.sleep(0.1)
+        assert popup.is_closed(), "날짜를 골랐는데 팝업이 닫히지 않음"
         await asyncio.sleep(0.5)
         assert await page.evaluate("document.getElementById('dptDt').value") == "20261101"
     finally:

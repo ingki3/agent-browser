@@ -3791,6 +3791,7 @@ class ActionDispatcher:
         self.last_related_nav = {}
         self.last_relation_only = None
         self._input_sent = False
+        self._scroll_doc_changed = False  # WS-100: 이번 scroll 이 본 주 프레임 문서 바뀜(예외 합류에서도 flag 유지)
         self._outside_modal_info = None
         self._dialogs = []
         self._install_dialog_listener()
@@ -3815,6 +3816,9 @@ class ActionDispatcher:
                 error_code=ErrorCode.PAGE_CRASHED,
                 error_message=f"{type(exc).__name__}: {public_error_text(exc)}",  # WS-79 B8: 호출 기록 제외
             )
+        if self._scroll_doc_changed:
+            # WS-100 (#282): 스크롤 중 주 프레임 문서가 바뀌었다 — 성공·실패·오류 모양은 그대로, 재관찰만 요구.
+            result.reobserve_required = True
         if open_at_start and self._top_page() is top_at_start and action is not ActionType.TAB_CONTROL:
             if (not result.success and not closed_by_exc and action in _CLOSE_EFFECT_ACTIONS and self._input_sent
                     and not _page_closed(top_at_start) and self._is_popup_tab()):
@@ -7267,8 +7271,71 @@ class ActionDispatcher:
             success=True, action=action, retry_safe=True, data={"url": page.url}
         )
 
+    def _watch_scroll_doc_change(self, top: Any) -> Dict[str, Any]:
+        """WS-100 (#282): 스크롤 동안 최상위 Page 주 프레임의 문서 바뀜을 듣는다(리스너만 — 왕복·대기 0).
+
+        새 문서 커밋은 navigate 의 기존 계수기(_watch_document_commits)를 그대로 쓰고, 같은 문서의 주소 변경은 주
+        프레임 'framenavigated' 마다 첫 '#' 앞부분을 직전 주소와 비교해 한 번이라도 다르면 latch 를 켠다(/a→/b→/a 도
+        잡는다 — 시작·끝 비교가 아니다). hash-only·주소 그대로인 history state 변경·하위 프레임 이동은 세지 않는다.
+        이벤트 API 가 없으면(가짜 페이지) 아무것도 걸지 않는다.
+        """
+        state: Dict[str, Any] = {"commits": self._watch_document_commits(top), "url_changed": False, "handler": None}
+        on = getattr(top, "on", None)
+        main = getattr(top, "main_frame", None)
+        if main is None or not callable(on) or not callable(getattr(top, "remove_listener", None)):
+            return state
+        try:
+            last = [str(top.url).split("#", 1)[0]]
+        except Exception:  # noqa: BLE001 — 주소를 못 읽으면 주소 비교는 하지 않는다
+            return state
+
+        def handler(frame: Any) -> None:
+            if frame is not main:
+                return
+            try:
+                url = str(frame.url).split("#", 1)[0]
+            except Exception:  # noqa: BLE001
+                return
+            if url != last[0]:
+                state["url_changed"] = True
+            last[0] = url
+
+        try:
+            on("framenavigated", handler)
+        except Exception:  # noqa: BLE001
+            return state
+        state["handler"] = handler
+        state["page"] = top
+        return state
+
+    def _unwatch_scroll_doc_change(self, state: Dict[str, Any]) -> bool:
+        """리스너를 떼고, 감시 구간에 주 프레임 새 문서 커밋 또는 주소 변경이 있었는지 돌려준다."""
+        self._unwatch_document_commits(state["commits"])
+        if state.get("handler") is not None:
+            try:
+                state["page"].remove_listener("framenavigated", state["handler"])
+            except Exception:  # noqa: BLE001
+                pass
+        return (state["commits"].get("count") or 0) > 0 or bool(state["url_changed"])
+
     async def _elementless_scroll(self, action: ActionType, params: Dict[str, Any], page: Any) -> ActionResult:
-        """scroll(WS-48 분해)."""
+        """scroll(WS-48 분해). WS-100: 감시 구간은 첫 판독 전부터 재시도 끝까지 — 실패·취소에도 finally 에서 해제.
+
+        본 문서 변경은 self._scroll_doc_changed 에도 남긴다 — 판독 실패가 dispatch 의 기존 E_PAGE_CRASHED 로 합류해도
+        flag 만 합치도록(오류 모양은 그대로). 취소처럼 응답이 없는 경로는 다음 dispatch 입구에서 지워진다.
+        """
+        watch = self._watch_scroll_doc_change(self._top_page())
+        try:
+            result = await self._scroll_and_judge(action, params, page)
+        finally:
+            changed = self._unwatch_scroll_doc_change(watch)
+            self._scroll_doc_changed = changed
+        if changed:
+            result.reobserve_required = True
+        return result
+
+    async def _scroll_and_judge(self, action: ActionType, params: Dict[str, Any], page: Any) -> ActionResult:
+        """요소 없는 스크롤 본체 — 높이/실제 이동량/150ms 대기/문맥 파괴 시 1회 재시도/성공 판정(기존 그대로)."""
         distance = params.get("distance", 500)
         delta = distance if params.get("direction", "down") == "down" else -distance
         try:

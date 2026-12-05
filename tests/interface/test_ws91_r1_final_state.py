@@ -126,8 +126,21 @@ def _base_failure(r: Any) -> None:
 @requires_chromium
 @pytest.mark.parametrize("nav_settle", [True, False])
 @pytest.mark.parametrize("code", ["404", "500"])
-async def test_b1_error_status_result_with_same_field_succeeds_like_base(srv, probe, nav_settle, code):
+async def test_b1_error_status_result_with_same_field_succeeds_like_base(srv, probe, nav_settle, code, monkeypatch):
     """기준 성공 3/3(value_applied) — 즉시 404·500 결과 문서에 같은 id·값 칸. 대상도 성공 3/3."""
+    if not nav_settle:
+        # #301: nav_settle=False 의 Enter 는 이동을 기다리지 않는다(no_wait_after·0.3초 마감 — 문서화된 한계). 이 시험이
+        # 재는 것은 '판정 시점에 결과 문서가 이미 왔을 때 404·500 이라도 같은 칸·값이면 성공'이므로, 이 시험에서만
+        # Enter 직후 결과 문서 DCL 까지 상한 있게 동기화해 그 전제를 만든다(제품 Enter·마감·단정은 그대로).
+        from actions import ActionDispatcher
+
+        real_press = ActionDispatcher._press_enter
+
+        async def press(self, target):
+            await real_press(self, target)
+            await self._top_page().wait_for_url(f"**/result/{code}?*", wait_until="domcontentloaded", timeout=5000)
+
+        monkeypatch.setattr(ActionDispatcher, "_press_enter", press)
     async with BrowserMCPServer(nav_settle=nav_settle, recipes=False) as s:
         for _ in range(3):
             r = await _submit(s, srv.base + f"/form/{code}")

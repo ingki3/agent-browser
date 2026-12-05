@@ -686,8 +686,23 @@ async def _stdio(body, *extra: str) -> Any:
 
 
 @requires_chromium
-async def test_g_stdio_on_demand_starts_headless(site):
+async def test_g_stdio_on_demand_starts_headless(site, monkeypatch):
     from browser import serve_profile as sp
+    import mcp.client.stdio as transport
+
+    # #284: SDK client 는 stdin 을 닫은 뒤 2초만 정상 종료를 기다리고 자식을 강제 종료한다 — 부하에서 그 2초 안에
+    # 정리(임시 프로필 삭제)가 끝나지 못하면 시험 transport 가 제품의 정상 종료를 끊는다. 이 시험 client 만 정상 종료
+    # 대기 상한을 늘리고(제품 지연·판정 기준 아님), 실제 정상 exit(0)를 증명한 뒤 기존 폴더·프로세스 부재를 단정한다.
+    monkeypatch.setattr(transport, "PROCESS_TERMINATION_TIMEOUT", 45.0)
+    created = []
+    real_create = transport._create_platform_compatible_process
+
+    async def create(*args, **kwargs):
+        process = await real_create(*args, **kwargs)
+        created.append(process)
+        return process
+
+    monkeypatch.setattr(transport, "_create_platform_compatible_process", create)
 
     async def body(call):
         nav = await call("browser_navigate", {"url": site.url + "/pay"})
@@ -695,6 +710,8 @@ async def test_g_stdio_on_demand_starts_headless(site):
         return nav, st
 
     nav, st = await _stdio(body)
+    assert len(created) == 1, created
+    assert created[0].returncode == 0, ("전제: transport 강제 종료가 아니라 정상 종료", created[0].returncode)
     assert nav["success"]
     assert st["data"]["window"] == {"mode": "on-demand", "state": "headless", "sticky": False}
     sid = st["data"]["control"]["server_id"]
