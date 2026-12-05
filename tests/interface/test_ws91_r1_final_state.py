@@ -148,18 +148,65 @@ async def test_b1_error_status_result_with_same_field_succeeds_like_base(srv, pr
             assert r.data.get("last_http_status") == int(code), r.data  # 상태는 기존 data 신호로만
 
 
+def _defer_enter_budget_until_result(monkeypatch: Any, url_glob: str) -> List[str]:
+    """#302 — 상태 시험 전용 준비(제품 코드·0.3초 상수·비대기 동작·판정 함수는 그대로).
+
+    실제 `_press_enter`(no_wait_after Enter)를 보낸 뒤 결과 URL 의 DCL 을 상한(5초) 있게 기다려 결과 문서 도착을
+    증명하고, 상태 판독의 0.3초 예산 시작(`_enter_sent`)만 그 준비가 끝난 뒤로 미룬다 — 준비 대기를 예산에 넣으면
+    부하·느린 응답에서 예산이 먼저 끝나 결과 문서를 읽지 못한다(기존 navigation_started 성공, #302). 시간 정책 자체는
+    별도 비대기/마감 시험(test_ws91_enter_tail.py)이 잰다. 반환 목록은 준비가 실제로 확인한 결과 주소(조건 성립 확인용)."""
+    from actions import ActionDispatcher
+
+    real_press = ActionDispatcher._press_enter
+    arrived: List[str] = []
+
+    async def press(self: Any, target: Any) -> None:
+        self.__dict__["_enter_sent"] = lambda: None  # 예산 시작 보류(이 호출 안에서만)
+        try:
+            await real_press(self, target)
+        finally:
+            del self.__dict__["_enter_sent"]
+        page = self._top_page()
+        await page.wait_for_url(url_glob, wait_until="domcontentloaded", timeout=5000)
+        arrived.append(page.url)
+        self._enter_sent()  # 준비 완료 — 지금부터 실제 0.3초 판독 예산
+
+    monkeypatch.setattr(ActionDispatcher, "_press_enter", press)
+    return arrived
+
+
+async def _hold_result_response(s: BrowserMCPServer, delay_s: float) -> None:
+    """결정적 재현(#302): 결과 문서 응답을 delay_s 늦춘다 — 실제 브라우저·실제 로컬 HTTP, 응답만 지연(뒤 route 로 넘김)."""
+    if not delay_s:
+        return
+
+    async def hold(route: Any) -> None:
+        await asyncio.sleep(delay_s)
+        await route.fallback()
+
+    await s._page.route("**/result/**", hold)  # noqa: SLF001
+
+
 @requires_chromium
+@pytest.mark.parametrize("delay_s", [0.0, 0.8])
 @pytest.mark.parametrize("nav_settle", [True, False])
 @pytest.mark.parametrize("code", ["404", "500"])
-async def test_b1_empty_error_status_result_matches_base(srv, probe, nav_settle, code):
-    """빈 404·500 결과(칸 없음): 기준 nav_settle=False 실패(E_TIMEOUT 기대값 != None)·True 성공(navigated) 그대로."""
+async def test_b1_empty_error_status_result_matches_base(srv, probe, nav_settle, code, delay_s, monkeypatch):
+    """빈 404·500 결과(칸 없음): 기준 nav_settle=False 실패(E_TIMEOUT 기대값 != None)·True 성공(navigated) 그대로.
+
+    #302: nav_settle=False 는 결과 문서가 판독 예산 안에 와야 그 문서를 읽는다 — 부하·느린 응답(delay_s=0.8 결정적
+    재현)에서는 이 시험 전용 준비(_defer_enter_budget_until_result)로 결과 문서 도착 뒤에 예산을 시작한다."""
+    arrived = _defer_enter_budget_until_result(monkeypatch, f"**/result/{code}-empty?*") if not nav_settle else []
     async with BrowserMCPServer(nav_settle=nav_settle, recipes=False) as s:
+        await _hold_result_response(s, delay_s)
         for _ in range(3):
             r = await _submit(s, srv.base + f"/form/{code}-empty")
             if nav_settle:
                 assert r.success, (r.error_code, r.error_message)
             else:
                 _base_failure(r)
+    if not nav_settle:
+        assert len(arrived) == 3 and all(f"/result/{code}-empty?" in u for u in arrived), arrived  # 준비가 실제로 확인
 
 
 # ------------------------------------------------------------------ B2: 반환 직전 동기 확인

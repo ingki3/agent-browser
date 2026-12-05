@@ -14,9 +14,11 @@
 
 from __future__ import annotations
 
+import bisect
 import re
+import unicodedata
 from dataclasses import dataclass
-from typing import Dict, List, Pattern, Tuple
+from typing import Dict, List, Optional, Pattern, Tuple
 
 MASK = "[REDACTED]"
 
@@ -163,11 +165,219 @@ class MaskingReport:
         return self.total > 0
 
 
-def mask_text(text: str) -> MaskingReport:
-    """문자열에서 민감정보를 마스킹한다."""
-    if not text:
-        return MaskingReport(text=text, hits={})
+# ------------------------------------------------------------------ WS-101 (#159) 추가 숫자 탐지
+#
+# 기존 규칙·Luhn 을 먼저 그대로 돌린 **결과**에 덧붙여만 가린다(기존에 가린 구간은 되돌리지 않음). 판정은 문자열
+# 전체 NFKC 뷰에서 하고(전각 숫자·구분자 변형), 가림은 원문 span 에만 한다 — 정규화된 문자열로 원문을 바꾸지 않는다.
+# 기존 비숫자 규칙에는 어떤 전처리도 하지 않는다.
 
+#: 판정 뷰(NFKC 뒤)의 허용 수평 구분자. 연속 구분자는 숫자 사이 한 간격으로 본다. 줄바꿈·HTML(`<`·`>`)은 없다.
+#: NFKC 가 전각 `－／．`·U+3000·U+00A0·U+2007·U+2009·U+202F 를 이 안의 글자로 바꾼다(U+2011 → U+2010).
+_NUM_SEP = r"[ \t\-/.\u2010-\u2014\u2212]"
+#: 값싼 1차 판정: 구분자를 끼고 숫자 10개 이상 — 새 규칙 최소 길이(전화·계좌 10). 없으면 위치표를 만들지 않는다.
+_NUM_HINT = re.compile(r"[0-9](?:" + _NUM_SEP + r"*[0-9]){9}")
+#: 숫자열 전체(최대 길이). 앞뒤가 숫자가 아니고 구분자를 낀 숫자 묶음을 끝까지 먹는다 — 일부만 자르지 않는다.
+_NUM_RUN = re.compile(r"(?<![0-9])[0-9]+(?:" + _NUM_SEP + r"+[0-9]+)*")
+_NUM_GROUP = re.compile(r"[0-9]+")
+#: 판정 문맥은 같은 줄의 앞 20자(NFKC 뷰).
+_CONTEXT_CHARS = 20
+_ACCOUNT_WORD = re.compile(r"계좌|입금|송금|은행|예금주")
+#: 명시적 PII 필드 — 더 가까이 있으면 정상 필드 예외를 이긴다.
+_PII_FIELD = re.compile(r"계좌|입금|송금|은행|예금주|전화|연락처|휴대폰|핸드폰|주민|카드")
+#: 명시적 정상 필드 — 신규 매치보다 더 가까이 있으면(그 사이에 PII 필드가 없으면) 가리지 않는다.
+_PLAIN_FIELD = re.compile(r"주문(?:번호)?|운송장|송장|예약(?:번호)?|재고번호|가격|금액|일시|날짜")
+_NON_ASCII = re.compile(r"[^\x00-\x7f]+")
+_ASCII_CHAR = re.compile(r"[\x00-\x7f]")
+#: 첫 글자가 starter(ccc=0)인데도 앞 글자와 정준 합성되는 글자(UCD 15 primary composite 의 둘째 요소). 위치표의 경계
+#: 판정용 — 빠뜨려도 아래 검증(조각 NFKC 의 이어붙임 == 전체 NFKC)이 잡아 더 큰 조각으로 물러난다.
+_COMPOSING_STARTERS = frozenset((
+    0x09BE, 0x09D7, 0x0B3E, 0x0B56, 0x0B57, 0x0BBE, 0x0BD7, 0x0CC2, 0x0CD5, 0x0CD6, 0x0D3E, 0x0D57, 0x0DCF,
+    0x0DDF, 0x102E, 0x1B35, 0x11127, 0x1133E, 0x11357, 0x114B0, 0x114BA, 0x114BD, 0x115AF, 0x11930,
+))
+
+
+def _starts_chunk(ch: str) -> bool:
+    """이 글자 앞이 NFKC 경계(앞 글자와 합성·재배열되지 않음)인지. ASCII 는 늘 경계다."""
+    if ch < "\x80":
+        return True
+    if unicodedata.combining(ch):
+        return False
+    first = unicodedata.normalize("NFKD", ch)[0]
+    code = ord(first)
+    if unicodedata.combining(first) or 0x1160 <= code <= 0x11FF or 0xD7B0 <= code <= 0xD7FF:
+        return False  # 한글 중성·종성(호환 자모의 NFKD 포함)은 앞 초성과 합성된다
+    return code not in _COMPOSING_STARTERS
+
+
+class _NormMap:
+    """NFKC 뷰의 위치 → 원문 span. 매치가 있을 때만 만든다.
+
+    ASCII 글자 앞은 언제나 NFKC 경계다(ASCII 는 앞 글자와 합성되지 않고 재배열을 막는다). 그래서 원문을 약 4K 글자
+    블록(끝을 다음 ASCII 글자 앞에 맞춤)으로 나눠 블록별 NFKC 길이만 C 속도로 세고, 매치가 걸린 블록에서만 세밀한
+    위치표를 만든다. 블록 안은 [ASCII 구간(항등)] + [비ASCII 묶음(앞의 ASCII 한 글자 포함)] 으로 나눈다. 묶음이 이미
+    NFKC 면 항등, 아니면 경계 글자마다 조각으로 나눠 각 조각의 NFKC 를 그 조각 원문 전체에 대응시킨다(확장 `㍿`→4글자·
+    축약 조합형 한글→1글자). 조각 NFKC 의 이어붙임이 묶음 NFKC 와 다르면 묶음 하나로 물러난다(더 넓게 가림).
+    """
+
+    _BLOCK = 4096
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+        self._block_src: List[int] = []
+        self._block_norm: List[int] = []
+        self._fine: Dict[int, Tuple[List[int], List[Tuple[int, int, int, int, bool]]]] = {}
+        src = norm = 0
+        while src < len(text):
+            end = src + self._BLOCK
+            if end >= len(text):
+                end = len(text)
+            else:
+                nxt = _ASCII_CHAR.search(text, end)
+                end = nxt.start() if nxt else len(text)
+            block = text[src:end]
+            self._block_src.append(src)
+            self._block_norm.append(norm)
+            norm += len(block) if block.isascii() else len(unicodedata.normalize("NFKC", block))
+            src = end
+        self._block_src.append(len(text))
+
+    def _segments(self, index: int) -> Tuple[List[int], List[Tuple[int, int, int, int, bool]]]:
+        cached = self._fine.get(index)
+        if cached is not None:
+            return cached
+        starts: List[int] = []
+        segs: List[Tuple[int, int, int, int, bool]] = []  # (norm 시작, norm 끝, 원문 시작, 원문 끝, 항등)
+
+        def add(norm_at: int, s0: int, s1: int, size: int, ident: bool) -> int:
+            if size:
+                starts.append(norm_at)
+                segs.append((norm_at, norm_at + size, s0, s1, ident))
+            return norm_at + size
+
+        lo, hi = self._block_src[index], self._block_src[index + 1]
+        text = self._text
+        norm_at, src_at = self._block_norm[index], lo
+        for m in _NON_ASCII.finditer(text, lo, hi):
+            begin = m.start() - 1 if m.start() > lo else lo  # 앞 ASCII 한 글자 — 뒤 결합 부호와 합쳐질 수 있다
+            if begin > src_at:
+                norm_at = add(norm_at, src_at, begin, begin - src_at, True)
+            piece = text[begin:m.end()]
+            normed = unicodedata.normalize("NFKC", piece)
+            if normed == piece:
+                norm_at = add(norm_at, begin, m.end(), len(piece), True)
+            else:
+                cuts = [0] + [k for k in range(1, len(piece)) if _starts_chunk(piece[k])] + [len(piece)]
+                chunks = [(cuts[k], cuts[k + 1]) for k in range(len(cuts) - 1)]
+                parts = [unicodedata.normalize("NFKC", piece[a:b]) for a, b in chunks]
+                if "".join(parts) != normed:
+                    chunks, parts = [(0, len(piece))], [normed]
+                for (a, b), part in zip(chunks, parts):
+                    norm_at = add(norm_at, begin + a, begin + b, len(part), part == piece[a:b])
+            src_at = m.end()
+        add(norm_at, src_at, hi, hi - src_at, True)
+        self._fine[index] = (starts, segs)
+        return starts, segs
+
+    def _seg(self, pos: int) -> Tuple[int, int, int, int, bool]:
+        starts, segs = self._segments(bisect.bisect_right(self._block_norm, pos) - 1)
+        return segs[bisect.bisect_right(starts, pos) - 1]
+
+    def source(self, a: int, b: int) -> Tuple[int, int]:
+        """NFKC 뷰 [a, b) 를 덮는 원문 [시작, 끝) — 조각 중간이면 그 조각 원문 전체."""
+        first, last = self._seg(a), self._seg(b - 1)
+        start = first[2] + (a - first[0]) if first[4] else first[2]
+        end = last[2] + (b - last[0]) if last[4] else last[3]
+        return start, end
+
+
+def _numeric_kind(digits: str, cuts: frozenset) -> Optional[str]:
+    """숫자열 전체(구분자 제거)의 종류. 전화·주민은 기존 형태(구분자 위치)를, 카드는 Luhn 을 그대로 요구한다."""
+    n = len(digits)
+    if n in (10, 11) and digits[:2] == "01" and digits[2] in "016789" and cuts <= {3, n - 4}:
+        return "kr_phone"
+    if n == 13 and digits[6] in "1234" and cuts <= {6}:
+        return "kr_rrn"
+    if 13 <= n <= 19 and _luhn_valid(digits):
+        return "credit_card"
+    if 10 <= n <= 14:
+        return "kr_account"
+    return None
+
+
+def _last_end(pattern: Pattern[str], prefix: str) -> int:
+    end = -1
+    for m in pattern.finditer(prefix):
+        end = m.end()
+    return end
+
+
+def _context(norm: str, a: int, accepted: List[Tuple[int, int]]) -> str:
+    """같은 줄의 앞 20자 — 이 호출에서 이미 가린 숫자열은 MASK 로 본다(다시 돌려도 같은 판정: 멱등)."""
+    line = max(norm.rfind("\n", 0, a), norm.rfind("\r", 0, a)) + 1
+    pieces: List[str] = []
+    size, cur, i = 0, a, len(accepted) - 1
+    while cur > line and size < _CONTEXT_CHARS:
+        if i >= 0 and accepted[i][1] == cur:
+            pieces.append(MASK)
+            size += len(MASK)
+            cur = accepted[i][0]
+            i -= 1
+            continue
+        stop = accepted[i][1] if i >= 0 and accepted[i][1] > line else line
+        take = norm[max(stop, cur - (_CONTEXT_CHARS - size)):cur]
+        pieces.append(take)
+        size += len(take)
+        cur -= len(take)
+    return "".join(reversed(pieces))[-_CONTEXT_CHARS:]
+
+
+def _mask_numeric_variants(text: str) -> Tuple[str, Dict[str, int]]:
+    """WS-101 (#159): 기존 규칙이 놓친 전각·구분자 변형 전화·주민·카드와 문맥 있는 계좌를 원문 span 에서 가린다."""
+    norm = text if text.isascii() else unicodedata.normalize("NFKC", text)
+    if _NUM_HINT.search(norm) is None:
+        return text, {}
+    accepted: List[Tuple[int, int]] = []
+    kinds: List[str] = []
+    for m in _NUM_RUN.finditer(norm):
+        run = m.group(0)
+        groups = _NUM_GROUP.findall(run)
+        digits = "".join(groups)
+        if len(digits) < 10:
+            continue
+        cuts, at = set(), 0
+        for g in groups[:-1]:
+            at += len(g)
+            cuts.add(at)
+        kind = _numeric_kind(digits, frozenset(cuts))
+        if kind is None:
+            continue
+        prefix = _context(norm, m.start(), accepted)
+        if _last_end(_PLAIN_FIELD, prefix) > _last_end(_PII_FIELD, prefix):
+            continue  # 더 가까운 명시적 정상 필드(주문번호·운송장·날짜 …) — 신규 매치만 양보
+        if kind == "kr_account" and _ACCOUNT_WORD.search(prefix) is None:
+            continue
+        accepted.append(m.span())
+        kinds.append(kind)
+    if not accepted:
+        return text, {}
+    spans = accepted if norm is text or norm == text else [_NormMap(text).source(a, b) for a, b in accepted]
+    out: List[str] = []
+    hits: Dict[str, int] = {}
+    pos = 0
+    for (start, end), kind in zip(spans, kinds):
+        start = max(start, pos)  # 한 원문 조각이 두 매치에 걸치면 합친다
+        if end <= pos:
+            continue
+        out.append(text[pos:start])
+        out.append(MASK)
+        pos = end
+        hits[kind] = hits.get(kind, 0) + 1
+    out.append(text[pos:])
+    return "".join(out), hits
+
+
+def _mask_legacy(text: str) -> Tuple[str, Dict[str, int]]:
+    """기존(v1.27.0) 규칙과 Luhn 카드 — 순서·결과 그대로."""
     hits: Dict[str, int] = {}
     result = text
 
@@ -179,6 +389,18 @@ def mask_text(text: str) -> MaskingReport:
     result, card_hits = _mask_card_numbers(result)
     if card_hits:
         hits["credit_card"] = card_hits
+    return result, hits
+
+
+def mask_text(text: str) -> MaskingReport:
+    """문자열에서 민감정보를 마스킹한다."""
+    if not text:
+        return MaskingReport(text=text, hits={})
+
+    result, hits = _mask_legacy(text)
+    result, extra = _mask_numeric_variants(result)
+    for name, n in extra.items():
+        hits[name] = hits.get(name, 0) + n
 
     return MaskingReport(text=result, hits=hits)
 
