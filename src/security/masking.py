@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import bisect
+import datetime
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -186,6 +187,21 @@ _ACCOUNT_WORD = re.compile(r"계좌|입금|송금|은행|예금주")
 _PII_FIELD = re.compile(r"계좌|입금|송금|은행|예금주|전화|연락처|휴대폰|핸드폰|주민|카드")
 #: 명시적 정상 필드 — 신규 매치보다 더 가까이 있으면(그 사이에 PII 필드가 없으면) 가리지 않는다.
 _PLAIN_FIELD = re.compile(r"주문(?:번호)?|운송장|송장|예약(?:번호)?|재고번호|가격|금액|일시|날짜")
+#: 명시적 버전·소수·측정 필드 — 정상 필드와 같이 더 가까우면 신규 매치를 막는다(R2). 영문 낱말은 앞뒤가 영문자가
+#: 아닐 때만(`server`·`TV` 의 일부가 아님). 숫자에 바로 붙은 `v3.2…` 는 단어 경계(R3)가 따로 막는다.
+_MEASURE_FIELD = re.compile(
+    r"버전|빌드|소수|측정|좌표|위도|경도|수치|값|(?<![A-Za-z])(?:version|ver|build|decimal|v)(?![A-Za-z])", re.I
+)
+#: 명시적 PII 표지(필드 이름). 날짜·시각·소수 **모양** 예외를 이기는 것은 이것뿐이다 — 입금·송금·은행·예금주는 거래 문맥
+#: 낱말이라 날짜와 함께 흔히 쓰인다(`입금 2024-12-05 14:25`).
+_PII_LABEL = re.compile(r"계좌|전화|연락처|휴대폰|핸드폰|주민|카드")
+#: 정상 달력 날짜 + 시(뒤에 `:분`). 판정 뷰(NFKC)라 전각 `－／．` 도 여기 글자다. 숫자열 run 은 `:` 에서 끝난다.
+_DATE_HOUR = re.compile(r"((?:19|20)[0-9]{2})[-/.][ \t]*([0-9]{1,2})[-/.][ \t]*([0-9]{1,2})\.?[ \t]+([0-9]{1,2})")
+_MINUTE_AFTER = re.compile(r":[0-5][0-9]")
+#: 소수 모양: 정수부(0 또는 앞자리 0 아님, 1–3자리) + 점 하나 + 긴 소수부(8자리 이상).
+_DECIMAL = re.compile(r"(?:0|[1-9][0-9]{0,2})\.[0-9]{8,}")
+#: 단어 경계(판정 뷰): 영문자·숫자·밑줄에 붙은 숫자열은 기존 `\b` 규칙처럼 잡지 않는다. 전각 영문은 NFKC 로 영문이 된다.
+_WORD_CHAR = re.compile(r"[0-9A-Za-z_]")
 _NON_ASCII = re.compile(r"[^\x00-\x7f]+")
 _ASCII_CHAR = re.compile(r"[\x00-\x7f]")
 #: 첫 글자가 starter(ccc=0)인데도 앞 글자와 정준 합성되는 글자(UCD 15 primary composite 의 둘째 요소). 위치표의 경계
@@ -313,22 +329,47 @@ def _last_end(pattern: Pattern[str], prefix: str) -> int:
 
 def _context(norm: str, a: int, accepted: List[Tuple[int, int]]) -> str:
     """같은 줄의 앞 20자 — 이 호출에서 이미 가린 숫자열은 MASK 로 본다(다시 돌려도 같은 판정: 멱등)."""
-    line = max(norm.rfind("\n", 0, a), norm.rfind("\r", 0, a)) + 1
+    # 줄 시작은 창 안에서만 찾는다 — 문서 앞까지 rfind 하면 매치마다 입력 길이만큼 훑어 N×K 가 된다. 숫자열(가린 구간)
+    # 에는 줄바꿈이 없으므로 가져온 조각 안의 마지막 줄바꿈에서 멈추면 같은 문맥이다.
     pieces: List[str] = []
     size, cur, i = 0, a, len(accepted) - 1
-    while cur > line and size < _CONTEXT_CHARS:
+    while cur > 0 and size < _CONTEXT_CHARS:
         if i >= 0 and accepted[i][1] == cur:
             pieces.append(MASK)
             size += len(MASK)
             cur = accepted[i][0]
             i -= 1
             continue
-        stop = accepted[i][1] if i >= 0 and accepted[i][1] > line else line
+        stop = accepted[i][1] if i >= 0 else 0
         take = norm[max(stop, cur - (_CONTEXT_CHARS - size)):cur]
+        newline = max(take.rfind("\n"), take.rfind("\r"))
+        if newline >= 0:
+            pieces.append(take[newline + 1:])
+            break
         pieces.append(take)
         size += len(take)
         cur -= len(take)
     return "".join(reversed(pieces))[-_CONTEXT_CHARS:]
+
+
+def _is_date_hour(norm: str, a: int, b: int) -> bool:
+    """숫자열 run [a, b) 전체가 정상 달력 날짜 + 시이고 바로 뒤에 `:분` 이 오는지(R1). 달력에 없는 날짜는 아니다."""
+    m = _DATE_HOUR.fullmatch(norm, a, b)
+    if m is None or _MINUTE_AFTER.match(norm, b) is None:
+        return False
+    year, month, day, hour = (int(g) for g in m.groups())
+    if hour > 23:
+        return False
+    try:
+        datetime.date(year, month, day)
+    except ValueError:
+        return False
+    return True
+
+
+def _plain_shape(norm: str, a: int, b: int) -> bool:
+    """신규 탐지에서 빼는 정상 값 모양: 날짜+시각(R1)·소수(R2)."""
+    return _is_date_hour(norm, a, b) or _DECIMAL.fullmatch(norm, a, b) is not None
 
 
 def _mask_numeric_variants(text: str) -> Tuple[str, Dict[str, int]]:
@@ -351,16 +392,26 @@ def _mask_numeric_variants(text: str) -> Tuple[str, Dict[str, int]]:
         kind = _numeric_kind(digits, frozenset(cuts))
         if kind is None:
             continue
-        prefix = _context(norm, m.start(), accepted)
-        if _last_end(_PLAIN_FIELD, prefix) > _last_end(_PII_FIELD, prefix):
-            continue  # 더 가까운 명시적 정상 필드(주문번호·운송장·날짜 …) — 신규 매치만 양보
+        a, b = m.span()
+        if (a and _WORD_CHAR.match(norm, a - 1)) or _WORD_CHAR.match(norm, b):
+            continue  # 영문자·숫자에 붙은 숫자열(식별자·URL 경로) — 기존 규칙의 단어 경계와 같게(R3)
+        prefix = _context(norm, a, accepted)
+        plain = max(_last_end(_PLAIN_FIELD, prefix), _last_end(_MEASURE_FIELD, prefix))
+        if plain > _last_end(_PII_FIELD, prefix):
+            continue  # 더 가까운 명시적 정상·버전·측정 필드(주문번호·운송장·날짜·버전·소수 …) — 신규 매치만 양보
+        if _plain_shape(norm, a, b) and _last_end(_PII_LABEL, prefix) <= plain:
+            continue  # 날짜+시각·소수 모양 — 더 가까운 명시적 PII 표지(계좌·전화·카드 …)가 없으면 신규 매치만 양보
         if kind == "kr_account" and _ACCOUNT_WORD.search(prefix) is None:
             continue
-        accepted.append(m.span())
+        accepted.append((a, b))
         kinds.append(kind)
     if not accepted:
         return text, {}
-    spans = accepted if norm is text or norm == text else [_NormMap(text).source(a, b) for a, b in accepted]
+    if norm is text or norm == text:
+        spans = accepted
+    else:
+        source_map = _NormMap(text)  # 매치가 있을 때만, 이 호출에서 한 번만 만든다(매치마다 만들면 N×K)
+        spans = [source_map.source(a, b) for a, b in accepted]
     out: List[str] = []
     hits: Dict[str, int] = {}
     pos = 0
