@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Dict, List, Pattern, Tuple
+from bisect import bisect_right
+from typing import Callable, Dict, List, Optional, Pattern, Tuple, Union
 
 MASK = "[REDACTED]"
 
@@ -131,6 +132,12 @@ _SENSITIVE_KEY = re.compile(
 )
 
 
+def _is_card_number(raw: str) -> bool:
+    """카드 후보 문자열이 13~19자리이고 Luhn을 통과하는지 판정한다."""
+    digits = re.sub(r"[ -]", "", raw)
+    return 13 <= len(digits) <= 19 and _luhn_valid(digits)
+
+
 def _mask_card_numbers(text: str) -> Tuple[str, int]:
     """Luhn을 통과하는 13~19자리 숫자열만 마스킹한다."""
     count = 0
@@ -138,13 +145,149 @@ def _mask_card_numbers(text: str) -> Tuple[str, int]:
     def _sub(match: re.Match) -> str:
         nonlocal count
         raw = match.group(0)
-        digits = re.sub(r"[ -]", "", raw)
-        if 13 <= len(digits) <= 19 and _luhn_valid(digits):
+        if _is_card_number(raw):
             count += 1
             return MASK
         return raw
 
     return _CARD_CANDIDATE.sub(_sub, text), count
+
+
+#: 전각 숫자 ０–９(U+FF10–FF19)만 ASCII 숫자로 1:1 바꾼다(#159 축소안).
+#: 구분자 변형·NFKC 전체·계좌·문맥 예외는 범위 밖이다(#307).
+_FULLWIDTH_DIGITS = "".join(chr(0xFF10 + i) for i in range(10))
+_FULLWIDTH_TO_ASCII = str.maketrans(_FULLWIDTH_DIGITS, "0123456789")
+_HAS_FULLWIDTH_DIGIT = re.compile("[" + _FULLWIDTH_DIGITS + "]")
+
+
+#: 치환 템플릿의 그룹 참조(``\\1``). 기존 템플릿은 이 형태만 쓴다.
+_GROUP_REF = re.compile(r"\\(\d)")
+
+#: (판정 뷰 시작, 끝, 원문 시작) — 현재 문자열에서 원문 글자를 그대로 복사한 구간.
+_Copy = Tuple[int, int, int]
+#: 치환 조각: 글자 그대로(str) 또는 그룹 번호(int).
+_Part = Union[str, int]
+
+
+def _template_parts(template: str) -> Tuple[_Part, ...]:
+    """``m.expand(template)`` 와 같은 결과를 내는 조각 목록으로 나눈다."""
+    parts: List[_Part] = []
+    pos = 0
+    for ref in _GROUP_REF.finditer(template):
+        if ref.start() > pos:
+            parts.append(template[pos:ref.start()])
+        parts.append(int(ref.group(1)))
+        pos = ref.end()
+    if pos < len(template):
+        parts.append(template[pos:])
+    for part in parts:
+        if isinstance(part, str) and "\\" in part:
+            raise ValueError(f"지원하지 않는 치환 템플릿: {template!r}")
+    return tuple(parts)
+
+
+_RULE_PARTS: Tuple[Tuple[MaskRule, Tuple[_Part, ...]], ...] = tuple(
+    (rule, _template_parts(rule.replacement)) for rule in MASK_RULES
+)
+_MASK_PARTS: Tuple[_Part, ...] = (MASK,)
+
+
+def _carry(copies: List[_Copy], starts: List[int], a: int, b: int, dest: int,
+           out: List[_Copy]) -> None:
+    """현재 문자열 ``[a, b)`` 안의 원문 복사 구간을 새 위치 ``dest`` 로 옮겨 적는다."""
+    if a >= b:
+        return
+    i = max(bisect_right(starts, a) - 1, 0)
+    while i < len(copies):
+        s, e, o = copies[i]
+        if s >= b:
+            break
+        lo, hi = max(s, a), min(e, b)
+        if lo < hi:
+            out.append((dest + lo - a, dest + hi - a, o + lo - s))
+        i += 1
+
+
+def _sub_tracked(
+    pattern: Pattern[str],
+    parts_for: Callable[[re.Match], Optional[Tuple[_Part, ...]]],
+    cur: str,
+    copies: List[_Copy],
+) -> Tuple[str, List[_Copy], int]:
+    """``pattern.subn`` 과 같은 결과를 내면서 원문 복사 구간을 함께 갱신한다.
+
+    ``parts_for`` 가 None 이면 그 match 는 바꾸지 않는다(카드 Luhn 실패 = 원문 그대로).
+    """
+    pieces: List[str] = []
+    new: List[_Copy] = []
+    starts: List[int] = []
+    pos = out_len = count = 0
+    for m in pattern.finditer(cur):
+        parts = parts_for(m)
+        if parts is None:
+            continue
+        if not count:
+            starts = [c[0] for c in copies]
+        start, end = m.span()
+        _carry(copies, starts, pos, start, out_len, new)
+        pieces.append(cur[pos:start])
+        out_len += start - pos
+        for part in parts:
+            if isinstance(part, int):
+                gs, ge = m.span(part)
+                if gs < 0:
+                    continue
+                _carry(copies, starts, gs, ge, out_len, new)
+                pieces.append(cur[gs:ge])
+                out_len += ge - gs
+            else:
+                pieces.append(part)
+                out_len += len(part)
+        pos = end
+        count += 1
+    if not count:
+        return cur, copies, 0
+    _carry(copies, starts, pos, len(cur), out_len, new)
+    pieces.append(cur[pos:])
+    return "".join(pieces), new, count
+
+
+def _mask_fullwidth_view(text: str) -> "MaskingReport":
+    """전각 숫자 입력을 원문에서 한 번만 판정한다(#159 축소안).
+
+    판정 뷰 ``view`` 는 전각 숫자 ０–９ 만 ASCII 로 바꾼 같은 길이 문장이다. 기존 규칙 전체를
+    ``mask_text`` 와 같은 순서·순차 적용·치환으로 ``view`` 에 한 번 돌린다. 그동안 결과 문자열의
+    어느 구간이 원문 글자를 그대로 복사한 것인지 추적해, 마지막에 그 구간만 원문 글자로 되돌린다.
+
+    따라서 ``ascii(결과) == mask_text(view).text`` 이고 hits 도 ``view`` 기준과 같다. 가려지지 않은
+    글자는 원문 그대로다(전각은 전각으로 남는다).
+    """
+    cur = text.translate(_FULLWIDTH_TO_ASCII)
+    copies: List[_Copy] = [(0, len(cur), 0)]
+    hits: Dict[str, int] = {}
+
+    for rule, parts in _RULE_PARTS:
+        cur, copies, n = _sub_tracked(rule.pattern, lambda m, p=parts: p, cur, copies)
+        if n:
+            hits[rule.name] = hits.get(rule.name, 0) + n
+
+    cur, copies, card_hits = _sub_tracked(
+        _CARD_CANDIDATE,
+        lambda m: _MASK_PARTS if _is_card_number(m.group(0)) else None,
+        cur,
+        copies,
+    )
+    if card_hits:
+        hits["credit_card"] = card_hits
+
+    out: List[str] = []
+    pos = 0
+    for s, e, o in copies:
+        out.append(cur[pos:s])
+        out.append(text[o:o + e - s])
+        pos = e
+    out.append(cur[pos:])
+    return MaskingReport(text="".join(out), hits=hits)
 
 
 @dataclass
@@ -167,6 +310,9 @@ def mask_text(text: str) -> MaskingReport:
     """문자열에서 민감정보를 마스킹한다."""
     if not text:
         return MaskingReport(text=text, hits={})
+
+    if _HAS_FULLWIDTH_DIGIT.search(text):
+        return _mask_fullwidth_view(text)
 
     hits: Dict[str, int] = {}
     result = text
