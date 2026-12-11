@@ -1217,6 +1217,75 @@ _CLICK_PURPOSE_FN = """function () {
 #: WS-90: 목적 판정을 시도할 관찰 role — 편집 칸(contenteditable 은 generic)·tab·option, selector 대상('' — role 모름).
 #: 그 밖(button·link …)은 판독 없이 기준 실패 그대로(실패 경로 비용 0 — 이동 직전 클릭의 옛 문서 판정 시간 유지).
 _CLICK_PURPOSE_ROLES = frozenset({"", "combobox", "textbox", "searchbox", "spinbutton", "generic", "tab", "option"})
+#: WS-102 (#315): 선택 확인을 시도할 관찰 role — ARIA option, selector 대상('' — role 모름, 격리 판독이 role 을 본다).
+_OPTION_CHECK_ROLES = frozenset({"", "option"})
+#: 격리 world 보관 자리(그 문서의 게이트 world 전역 — 페이지 main world 에서 보이지 않는다).
+_OPTION_SLOT = "__abOptionPre"
+#: 이 신호가 있으면 기존 이동·새 탭·대화상자 판정이 우선이다(선택 확인을 하지 않는다).
+#: 기존 사후조건 '효과 없음' 판정 설명(verify_post_condition 이 내는 그 문구 — 새 문구를 만들지 않는다).
+_NO_EFFECT_DETAIL = verify_post_condition(
+    PageStateSnapshot(url="", dom_node_count=0), PageStateSnapshot(url="", dom_node_count=0)).detail
+_OPTION_NAV_SIGNALS = ("url_changed", "new_tab", "navigated", "navigation_started", "top:url_changed",
+                       "top:new_tab", "dialog_opened", TAB_NAVIGATED_SIGNAL)
+#: 소유 combobox 의 표시 글자(입력 칸은 value, 그 밖은 글자 — 소유 listbox 안 글자는 뺀다). 빈 값은 null(판독 근거 없음:
+#: 검색용 빈 input 을 '선택 표시가 빈 값'으로 보지 않는다). 공백은 하나로 접는다.
+_OPTION_DISPLAY_JS = """
+  const norm = (s) => String(s == null ? '' : s).replace(/\\s+/g, ' ').trim();
+  const shown = (c, list) => {
+    if (!c) return null;
+    let v;
+    if (c.tagName === 'INPUT' || c.tagName === 'TEXTAREA') v = c.value;
+    else {
+      v = '';
+      const w = document.createTreeWalker(c, NodeFilter.SHOW_TEXT);
+      for (let t = w.nextNode(); t; t = w.nextNode()) if (!(list && list.contains(t))) v += t.data;
+    }
+    v = norm(v);
+    return v ? v : null;
+  };
+  const sel = (o) => {
+    const a = o.getAttribute('aria-selected');
+    return a === null ? null : a.trim().toLowerCase();
+  };
+"""
+#: 클릭 **직전** 그 노드(클릭할 원본)에서: role=option 이고 소유 listbox 가 확정될 때만 상태를 읽고 원본 option·listbox·
+#: combobox 를 격리 world 에 보관한다(이후 css·id 재조회 없음). 소유 listbox 는 조상 role=listbox, 또는 aria-owns 로 이
+#: option 을 가진 listbox 가 정확히 하나. combobox 는 aria-controls/aria-owns 로 그 listbox 를 가리키는 것이 정확히 하나일 때만.
+_OPTION_PRE_FN = """function (nonce) {
+""" + _OPTION_DISPLAY_JS + """
+  const el = this;
+  if (!el || el.nodeType !== 1 || el.tagName === 'OPTION') return null;
+  if ((el.getAttribute('role') || '').trim().toLowerCase() !== 'option') return null;
+  const tokens = (n, a) => (n.getAttribute(a) || '').split(/\\s+/).filter(Boolean);
+  const root = el.getRootNode();
+  const isList = (n) => (n.getAttribute('role') || '').trim().toLowerCase() === 'listbox';
+  let list = null;
+  for (let n = el.parentElement; n; n = n.parentElement) if (isList(n)) { list = n; break; }
+  if (!list && el.id) {
+    const owners = Array.from(root.querySelectorAll('[aria-owns]')).filter((n) => isList(n) && tokens(n, 'aria-owns').includes(el.id));
+    if (owners.length === 1) list = owners[0];
+  }
+  if (!list) return null;
+  let combo = null;
+  if (list.id) {
+    const cs = Array.from(root.querySelectorAll('[role]')).filter((n) =>
+      (n.getAttribute('role') || '').trim().toLowerCase() === 'combobox'
+      && tokens(n, 'aria-controls').concat(tokens(n, 'aria-owns')).includes(list.id));
+    if (cs.length === 1) combo = cs[0];
+  }
+  globalThis[SLOT] = {n: nonce, o: el, l: list, c: combo};
+  return {sel: sel(el), multi: list.getAttribute('aria-multiselectable') === 'true',
+          name: norm(el.getAttribute('aria-label') || el.textContent), display: shown(combo, list), combo: !!combo};
+}""".replace("SLOT", json.dumps(_OPTION_SLOT))
+#: 클릭 **뒤** 같은 world 에서 보관한 원본으로만 읽는다(제거된 option 도 그 노드). 보관이 없거나 다른 클릭의 것이면 null.
+_OPTION_POST_EXPR = """((nonce) => {
+""" + _OPTION_DISPLAY_JS + """
+  const s = globalThis[SLOT];
+  if (!s || s.n !== nonce) return null;
+  delete globalThis[SLOT];
+  const live = !!(s.c && s.c.isConnected);
+  return {sel: sel(s.o), o_live: s.o.isConnected, c_live: live, display: live ? shown(s.c, s.l) : null};
+})(NONCE)""".replace("SLOT", json.dumps(_OPTION_SLOT))
 _ISO_GROUP_PIN = "ws85-pin"
 _ISO_GROUP_CHECK = "ws85-check"
 
@@ -4593,6 +4662,19 @@ class ActionDispatcher:
                 healed=healed_flag,
             )
 
+        if action is ActionType.CLICK and post.satisfied and not (confirmed or hidden_ok or toggled) \
+                and await self._option_unchanged(post):
+            # WS-102 (#315): 누른 ARIA option 의 선택이 확실히 그대로(목록만 닫힘) — 재클릭 없이 기존 즉시 no-effect 모양.
+            # 판독 불가·대응 불명(unknown)·이동은 여기 오지 않는다(기존 판정 그대로).
+            return self._result(
+                success=False,
+                action=action,
+                retry_safe=is_retry_safe(action, FailurePhase.POST_DISPATCH),
+                error_code=ErrorCode.TIMEOUT,
+                error_message=click_unsatisfied_message(_NO_EFFECT_DETAIL, window_entered=False),
+                reobserve_required=True,
+                healed=healed_flag,
+            )
         if post.satisfied or confirmed or hidden_ok or toggled:
             signals = post.signals
             if hidden_ok and not signals:
@@ -4622,6 +4704,7 @@ class ActionDispatcher:
         # --- [2] 이벤트 발송 -------------------------------------------------
         _CLICK_POINT.set(None)
         self._clicked_node = None  # WS-90 R1: 이 발송이 실제로 누른 노드의 정체(클릭 직전에 잡는다)
+        self._option_pre = None  # WS-102: 이 발송이 누른 ARIA option 의 클릭 전 상태(격리 world 보관 표지)
         self._fence_bound = None
         before = await self._capture_state(self.ctx.page, handle)
         root_before = await self._capture_root(mark_start=True)
@@ -5483,6 +5566,110 @@ class ActionDispatcher:
             except Exception:  # noqa: BLE001 — 마감 초과·문서 교체 중 판독 실패: 이동 결과(navigation_started)
                 pass
         raise _EnterNavigated()
+
+    # -- WS-102 (#315): ARIA option 클릭의 선택 확인 -------------------------------------------------------------
+
+    async def _option_state_before(self, handle: ElementHandle) -> Optional[Dict[str, Any]]:
+        """클릭 직전, 누를 그 노드(_clicked_node — 이미 잡은 정체, css 재조회 없음)가 소유 listbox 가 확정된 ARIA option 이면
+        그 상태를 읽고 원본 option·소유자를 그 문서의 격리 world 에 보관한다. 아니면·판독 불가면 None(기존 판정 그대로).
+
+        관찰 role 이 option 이거나 selector 대상(role '' — 내부 handle 은 role 을 모른다)일 때만 읽는다 — 그 밖 click 은 왕복 0."""
+        clicked = self.__dict__.get("_clicked_node")
+        if clicked is None or str(getattr(handle, "role", "") or "").lower() not in _OPTION_CHECK_ROLES:
+            return None
+        cdp, frame_id, backend, loader = clicked
+        nonce = int(self.__dict__.get("_option_nonce", 0)) + 1
+        self._option_nonce = nonce
+        group = _ISO_GROUP_GATE
+
+        async def run(context_id: int) -> Any:
+            try:
+                found = await cdp.send("DOM.resolveNode", {"backendNodeId": backend, "executionContextId": context_id,
+                                                            "objectGroup": group})
+                object_id = (found.get("object") or {}).get("objectId")
+                if not object_id:
+                    return None
+                called = await cdp.send("Runtime.callFunctionOn", {
+                    "objectId": object_id, "functionDeclaration": _OPTION_PRE_FN,
+                    "arguments": [{"value": nonce}], "returnByValue": True})
+                if called.get("exceptionDetails"):
+                    return None
+                return (called.get("result") or {}).get("value")
+            finally:
+                try:
+                    await cdp.send("Runtime.releaseObjectGroup", {"objectGroup": group})
+                except Exception:  # noqa: BLE001 — 문서가 이미 바뀜: 무해
+                    pass
+
+        try:
+            info = await self._in_gate_world(cdp, frame_id, run, expect_loader=loader)
+        except Exception:  # noqa: BLE001 — 의도된 fail-safe: 판독 불가 = 선택 확인 없음(기존 판정 그대로)
+            return None
+        if not isinstance(info, dict):
+            return None
+        return {**info, "nonce": nonce, "where": (cdp, frame_id, loader)}
+
+    async def _option_state_after(self, pre: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """클릭 뒤 같은 문서·같은 격리 world 에 보관한 원본 option·combobox 를 읽는다. 못 읽으면 None(unknown)."""
+        cdp, frame_id, loader = pre["where"]
+        expr = _OPTION_POST_EXPR.replace("NONCE", str(int(pre["nonce"])))
+
+        async def run(context_id: int) -> Any:
+            return await cdp.send("Runtime.evaluate", {"expression": expr, "contextId": context_id,
+                                                       "returnByValue": True})
+
+        try:
+            res = await self._in_gate_world(cdp, frame_id, run, expect_loader=loader)
+        except Exception:  # noqa: BLE001 — 문서 바뀜·문맥 소멸: unknown
+            return None
+        if not isinstance(res, dict) or res.get("exceptionDetails"):
+            return None
+        out = (res.get("result") or {}).get("value")
+        return out if isinstance(out, dict) else None
+
+    @staticmethod
+    def _option_verdict(pre: Dict[str, Any], post: Optional[Dict[str, Any]]) -> str:
+        """"confirmed"(선택 확인) / "unchanged"(확실한 불변) / "unknown"(판독 불가·대응 불명 — 기존 판정 유지).
+
+        근거는 보관한 원본 option 의 정확한 aria-selected, 또는 확인된 소유 combobox 표시값과 option 이름의 **정확한** 일치뿐
+        (부분 문자열·유사도·괄호 삭제 같은 추측 없음). aria-selected 생략은 기본 미선택. 위젯이 통째로 사라졌으면(원본 option·
+        combobox 모두 문서 밖) 낡은 속성을 불변 근거로 쓰지 않는다."""
+        if not isinstance(post, dict):
+            return "unknown"
+        valid = (None, "true", "false")
+        before, after = pre.get("sel"), post.get("sel")
+        live = bool(post.get("o_live") or post.get("c_live"))
+        if pre.get("multi"):
+            if before not in valid or after not in valid:
+                return "unknown"
+            if (before == "true") != (after == "true"):
+                return "confirmed"  # 생략→true, false→true, true→false(해제) 모두 그 항목의 실효 상태 변화
+            return "unchanged" if live else "unknown"
+        if before == "true" or after == "true":
+            return "confirmed"  # 재선택 포함
+        name, d0, d1 = pre.get("name") or "", pre.get("display"), post.get("display")
+        if name and d1 is not None and d1 == name:
+            return "confirmed"
+        if pre.get("combo") and d0 != d1:
+            return "unknown"  # 표시가 바뀌었지만 정확한 대응 없음(축약·가공 표시 등)
+        if not live or after not in valid:
+            return "unknown"
+        if after == "false":
+            return "unchanged"
+        if d0 is not None and d0 == d1:
+            return "unchanged"
+        return "unknown"
+
+    async def _option_unchanged(self, post: PostConditionResult) -> bool:
+        """click 성공 합류 지점: 보관한 option 의 선택이 확실히 그대로인가. 이동·새 탭·관계 탭 이동이 있었으면 기존 판정 우선."""
+        pre, self._option_pre = self.__dict__.get("_option_pre"), None
+        if not isinstance(pre, dict):
+            return False
+        if self._nav_info.get("nav_committed") or self.__dict__.get("_opened_pages") \
+                or self.__dict__.get("_related_navs") \
+                or any(str(s).startswith(_OPTION_NAV_SIGNALS) for s in post.signals):
+            return False
+        return self._option_verdict(pre, await self._option_state_after(pre)) == "unchanged"
 
     async def _click_purpose_signals(self, handle: ElementHandle) -> List[str]:
         """WS-90 (#245 B4): 효과 없는 click 의 목적 신호 — 격리 world, **실제로 클릭한 그 노드**에서만(R1 검증 B1).
@@ -6717,6 +6904,9 @@ class ActionDispatcher:
             # WS-90 R1 (검증 B1): 누를 그 노드의 정체(backendNodeId)·문서(loaderId)를 입력 직전에 잡는다 — 목적 판정은 그
             # 노드에서만(클릭 때 같은 selector 의 새 노드로 바뀌어도 그 새 노드를 읽지 않는다). 관문 앞(관문과 입력 사이 무 await).
             self._clicked_node = await self._capture_clicked_node(handle, params, target, fixed)
+            # WS-102 (#315): 그 노드가 소유 listbox 가 확정된 ARIA option 이면 클릭 전 선택 상태와 원본(option·소유자)을
+            # 격리 world 에 보관한다 — 사후 판정은 성공 합류 지점(_run_element_action)에서 그 원본으로만.
+            self._option_pre = await self._option_state_before(handle)
             await self._pointer_call(action, params, target, guard, fk, point,
                                      lambda **kw: target.click(button=button, **kw))
             sent()

@@ -48,6 +48,10 @@ def _page(mode: str) -> str:
         script = _js(700, cubic=False)
     elif mode == "js1600":
         script = _js(1600, cubic=True)
+    elif mode == "step70":
+        # 거친 타이머 라이브러리 모형: 70ms 마다 200px 씩 15번(약 1050ms) — 50ms 간격 두 판독이 같은 순간이 자주 있다.
+        script = ("window.scrollBy=(x,y)=>{let n=0;const h=setInterval(()=>{scrollTo(0,scrollY+200);"
+                  "if(++n>=15)clearInterval(h)},70)};")
     elif mode == "endless":
         # 멈추지 않는 페이지(자동 슬라이드 모형): 스크롤 요청 뒤 16ms 마다 계속 움직인다.
         script = "window.scrollBy=(x,y)=>{setInterval(()=>scrollTo(0,(scrollY+13)%7000),16)};"
@@ -147,6 +151,15 @@ async def test_js700_reports_settled_position(local):
     assert r.reobserve_required is False
     assert set(r.data) - {"latency_ms"} == {"scrolled", "scrolled_px"}
     assert elapsed < 0.15 + 1.5 + 0.6
+
+
+@requires_chromium
+async def test_coarse_steps_need_100ms_stable_window(local):
+    """70ms 간격 계단 이동: 두 판독이 같다는 것만으로는 정착이 아니다 — 100ms 안정 구간이 있어야 끝난 것."""
+    r, elapsed, _, y_late, start, _, _ = await _scroll(local, "step70")
+    assert y_late == start + 3000
+    assert r.success is True and r.error_code is None
+    assert r.data["scrolled_px"] == 3000 and r.reobserve_required is False, f"{r.data} {elapsed:.3f}s"
 
 
 @requires_chromium
