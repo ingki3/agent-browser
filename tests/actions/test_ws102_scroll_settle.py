@@ -125,7 +125,8 @@ async def _scroll(local: str, mode: str, distance: int = 3000):
         start_listeners = _listeners(p)
         start_y = await p.evaluate("Math.round(scrollY)")
         t = time.perf_counter()
-        r = await d.dispatch(ActionType.SCROLL, {"direction": "down", "distance": distance})
+        # 상한이 깨져 끝나지 않으면 시험이 매달리지 않고 실패하도록 넉넉한 바깥 상한(10초).
+        r = await asyncio.wait_for(d.dispatch(ActionType.SCROLL, {"direction": "down", "distance": distance}), 10)
         elapsed = time.perf_counter() - t
         end_listeners = _listeners(p)
         try:
