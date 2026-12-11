@@ -229,6 +229,28 @@ class _OpenWatch:
 _CONTEXT_DESTROYED = "Execution context was destroyed"
 #: 그때 새 문서 로드를 기다리는 상한 — 짧게(스텝 지연을 키우지 않게).
 _SCROLL_RELOAD_WAIT_MS = 5000
+#: WS-102 (#314): 기존 150ms 유예 안 보조 판독 간격(약 50·100ms 시점) — 새 고정 대기 아님.
+_SCROLL_SAMPLE_S = 0.05
+#: 움직임을 본 스크롤만: 정착 폴링 간격·안정 구간(이 시간 동안 위치 불변이어야 정착)·추가 상한(단조 deadline).
+_SCROLL_SETTLE_POLL_S = 0.05
+_SCROLL_SETTLE_STABLE_S = 0.1
+_SCROLL_SETTLE_CAP_S = 1.5
+#: 보조·정착 판독: 높이·위치 + 문서 표지(performance.timeOrigin — 새 문서의 위치를 이 스크롤의 위치로 쓰지 않게).
+_SCROLL_DOC_STATE_JS = (
+    "(() => { const el = document.scrollingElement || document.documentElement;"
+    " return [el ? el.scrollHeight : 0, Math.round(window.scrollY || (el ? el.scrollTop : 0) || 0),"
+    " performance.timeOrigin]; })()"
+)
+
+
+def _scroll_doc_state(v: Any) -> Tuple[Any, Optional[int], Any]:
+    """_SCROLL_DOC_STATE_JS 판독 → (높이, 위치|None, 문서 표지|None)."""
+    if isinstance(v, (list, tuple)) and len(v) == 3:
+        try:
+            return v[0], int(v[1]), v[2]
+        except (TypeError, ValueError):
+            return v[0], None, v[2]
+    return v, None, None
 #: 문서 높이 — body 가 아직 없는 순간(새 문서 head 수신 중)에도 null 에 걸리지 않게
 #: scrollingElement → documentElement 순으로 본다(WS-24 F1 로컬 재현).
 _SCROLL_HEIGHT_JS = (
@@ -3707,10 +3729,67 @@ class ActionDispatcher:
 
         before_height, before_y = _state(await page.evaluate(_SCROLL_STATE_JS))
         await page.evaluate(f"window.scrollBy(0, {delta})")
-        await page.wait_for_timeout(150)
-        after_height, after_y = _state(await page.evaluate(_SCROLL_STATE_JS))
+        # WS-102 (#314): 기존 150ms 유예 **안에서** 약 50·100ms 보조 위치 판독을 겹친다(일반 경로 반환을 늦추지 않음).
+        # 보조 판독의 예외·취소는 회수만 한다 — 주 판독(아래)의 예외·재시도 규칙과 실패 모양은 그대로.
+        samples: List[Tuple[Optional[int], Any]] = []
+        sampler = asyncio.ensure_future(ActionDispatcher._scroll_grace_samples(page, samples))
+        try:
+            await page.wait_for_timeout(150)
+            after_height, after_y = _state(await page.evaluate(_SCROLL_STATE_JS))
+        finally:
+            if not sampler.done():
+                sampler.cancel()
+            await asyncio.gather(sampler, return_exceptions=True)
+        settled = True
+        if after_y is not None and any(y is not None and y != after_y for y, _ in samples):
+            # 유예 안에서 실제 움직임을 봤다 — 이때만 정착(100ms 안정 구간)을 더 확인한다. 상한이면 미정착.
+            origin = next((o for _, o in reversed(samples) if o is not None), None)
+            after_height, after_y, settled = await ActionDispatcher._scroll_settle(
+                page, after_height, after_y, origin)
         moved = None if before_y is None or after_y is None else after_y - before_y
-        return after_height != before_height, moved
+        # 정착을 확인하지 못한 위치는 완료 위치라고 보증하지 않는다 — 기존 reobserve_required 로만 알린다(새 키 없음).
+        return after_height != before_height or not settled, moved
+
+    @staticmethod
+    async def _scroll_grace_samples(page: Any, out: List[Tuple[Optional[int], Any]]) -> None:
+        """WS-102: 기존 150ms 유예 안의 보조 판독(약 50·100ms). (세로 위치, 문서 표지) 를 out 에 쌓는다 — 실패는 조용히 멈춘다."""
+        for _ in range(2):
+            await asyncio.sleep(_SCROLL_SAMPLE_S)
+            try:
+                _, y, origin = _scroll_doc_state(await page.evaluate(_SCROLL_DOC_STATE_JS))
+            except Exception:  # noqa: BLE001 — 보조 판독 실패(문맥 소멸 등): 움직임 근거 없음(주 판독이 판정)
+                return
+            out.append((y, origin))
+
+    @staticmethod
+    async def _scroll_settle(page: Any, height: Any, y: int, origin: Any) -> Tuple[Any, int, bool]:
+        """WS-102: 움직이는 스크롤의 정착 확인 — 50ms 폴링, 같은 위치가 100ms 이상 이어져야 정착.
+
+        두 판독이 같다는 것만으로는 정착이 아니다(타이머·화면 갱신 사이 빈 구간). 상한은 기존 최종 판독 직후부터 단조
+        deadline 1500ms — sleep 과 판독 모두 남은 예산만 쓴다. 상한·보조 판독 실패·다른 문서(유예 판독과 문서 표지가
+        다름)면 그 앞 마지막 유효 위치와 미정착(False). 반환 (높이, 위치, 정착 확인)."""
+        deadline = time.monotonic() + _SCROLL_SETTLE_CAP_S
+        stable_since = time.monotonic()
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return height, y, False
+            await asyncio.sleep(min(_SCROLL_SETTLE_POLL_S, left))
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return height, y, False
+            try:
+                h2, y2, o2 = _scroll_doc_state(await asyncio.wait_for(page.evaluate(_SCROLL_DOC_STATE_JS), left))
+            except Exception:  # noqa: BLE001 — 상한 도달·문맥 소멸: 마지막 유효 위치, 정착 미확인(기존 성공은 그대로)
+                return height, y, False
+            now = time.monotonic()
+            if y2 is None or (origin is not None and o2 != origin):
+                return height, y, False
+            height = h2
+            if y2 != y:
+                y, stable_since = y2, now
+            elif now - stable_since >= _SCROLL_SETTLE_STABLE_S:
+                return height, y, True
 
     def _current_url(self) -> str:
         try:
