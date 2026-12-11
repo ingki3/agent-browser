@@ -216,6 +216,11 @@ async def test_unchanged_value_is_existing_no_effect_failure(local, route):
             st = await _state(s)
             assert st["display"] in (OLD, ""), f"fixture: 값이 그대로여야 한다 {model} {st}"
             assert st["hits"] == 1, f"재클릭 없음: {model} {st}"
+            if model == "react-select":
+                # R1: 원본 option 이 목록째 분리됐고 combobox 는 빈 검색 input(표시는 별도 SingleValue) — 분리된 옛
+                # aria-selected 만으로는 확실한 불변이 아니다(가상 목록 행 교체의 정상 선택과 구별 불가). unknown = 기존 판정.
+                assert r.success is True, r
+                continue
             assert_no_effect(r)
 
 
@@ -441,7 +446,13 @@ async def test_recipe_save_then_run_uses_same_judgment(local):
     ({"sel": "false", "multi": False, "name": "Beta", "display": "Beta Extra", "combo": True},
      {"sel": "false", "o_live": True, "c_live": True, "display": "Beta Extra"}, "unchanged"),  # 부분 문자열
     ({"sel": "false", "multi": False, "name": "Beta", "display": None, "combo": True},
-     {"sel": "false", "o_live": False, "c_live": True, "display": None}, "unchanged"),  # 빈 검색 input·제거
+     {"sel": "false", "o_live": False, "c_live": True, "display": None}, "unknown"),  # R1: 빈 검색 input·분리 = 대응 불명
+    ({"sel": "false", "multi": False, "name": "Beta", "display": None, "combo": True},
+     {"sel": "false", "o_live": True, "c_live": True, "display": None}, "unchanged"),  # 연결된 원본 미선택 그대로
+    ({"sel": "false", "multi": False, "name": "Beta", "display": "Alpha", "combo": True},
+     {"sel": "false", "o_live": False, "c_live": True, "display": "Alpha"}, "unchanged"),  # 분리돼도 표시 그대로·다름
+    ({"sel": "true", "multi": True, "name": "Beta", "display": None, "combo": True},
+     {"sel": "true", "o_live": False, "c_live": True, "display": None}, "unknown"),  # R1: 분리된 옛 true = 근거 아님
     ({"sel": "false", "multi": False, "name": "Beta", "display": None, "combo": True},
      {"sel": "false", "o_live": False, "c_live": False, "display": None}, "unknown"),  # 위젯 통째 사라짐
     ({"sel": None, "multi": True, "name": "Beta", "display": None, "combo": False},

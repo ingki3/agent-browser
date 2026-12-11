@@ -1219,6 +1219,8 @@ _CLICK_PURPOSE_FN = """function () {
 _CLICK_PURPOSE_ROLES = frozenset({"", "combobox", "textbox", "searchbox", "spinbutton", "generic", "tab", "option"})
 #: WS-102 (#315): 선택 확인을 시도할 관찰 role — ARIA option, selector 대상('' — role 모름, 격리 판독이 role 을 본다).
 _OPTION_CHECK_ROLES = frozenset({"", "option"})
+#: R2: 결속 판독(DOM.describeNode)이 이미 돌려준 노드 속성으로 본 '선택 확인 적용 여부' 기록 상한(최근 것만).
+_OPTION_SEEN_CAP = 32
 #: 격리 world 보관 자리(그 문서의 게이트 world 전역 — 페이지 main world 에서 보이지 않는다).
 _OPTION_SLOT = "__abOptionPre"
 #: 이 신호가 있으면 기존 이동·새 탭·대화상자 판정이 우선이다(선택 확인을 하지 않는다).
@@ -2820,6 +2822,7 @@ class ActionDispatcher:
                 if called.get("exceptionDetails"):
                     raise RuntimeError("격리 world 의미 판독 예외")
                 desc = await cdp.send("DOM.describeNode", {"objectId": object_id, "depth": 0})
+                self._note_option_kind(frame_id, desc.get("node"))
                 ident = int((desc.get("node") or {}).get("backendNodeId") or 0)
                 if not ident:
                     raise RuntimeError("격리 world 노드 식별 실패")
@@ -3375,6 +3378,7 @@ class ActionDispatcher:
                 backend = (node.get("node") or {}).get("backendNodeId")
                 if not backend:
                     raise RuntimeError("격리 world 노드 식별 실패")
+                self._note_option_kind(frame_id, node.get("node"))
                 return value, (cdp, frame_id, int(backend), oopif)
             finally:
                 try:
@@ -3766,6 +3770,7 @@ class ActionDispatcher:
                         if same is not True and await node.bounding_box() is not None:
                             return None
                     desc = await cdp.send("DOM.describeNode", {"objectId": oid, "depth": 0})
+                    self._note_option_kind(frame_id, desc.get("node"))
                     backend = (desc.get("node") or {}).get("backendNodeId")
                     return int(backend) if backend else None
                 finally:
@@ -5569,15 +5574,50 @@ class ActionDispatcher:
 
     # -- WS-102 (#315): ARIA option 클릭의 선택 확인 -------------------------------------------------------------
 
+    def _note_option_kind(self, frame_id: Any, node: Any) -> None:
+        """R2: 결속 판독이 **이미 받은** DOM.describeNode 노드(속성 포함)로 선택 확인 적용 여부를 기록한다 — 새 왕복 없음.
+
+        False(확실히 대상 아님: role 속성 없음·option 아님, 또는 native <option>)·True(role=option)·None(판단 보류 — 속성에
+        option 글자가 섞였지만 정확히 option 은 아님: 격리 판독이 정한다). 판정은 _OPTION_PRE_FN 의 첫 두 조건과 같다."""
+        if not isinstance(node, dict) or not node.get("backendNodeId"):
+            return
+        attrs = node.get("attributes") or []
+        role: Optional[str] = None
+        for i in range(0, len(attrs) - 1, 2):
+            if str(attrs[i]).lower() == "role":
+                role = str(attrs[i + 1])
+                break
+        kind: Optional[bool]
+        if node.get("nodeType") != 1 or node.get("nodeName") == "OPTION":
+            kind = False
+        elif role is None:
+            kind = False
+        else:
+            norm = role.strip().lower()
+            kind = True if norm == "option" else (None if "option" in norm else False)
+        seen = self.__dict__.get("_option_seen")
+        if seen is None:
+            seen = self._option_seen = {}
+        key = (str(frame_id), int(node["backendNodeId"]))
+        seen.pop(key, None)
+        seen[key] = kind
+        while len(seen) > _OPTION_SEEN_CAP:
+            seen.pop(next(iter(seen)))
+
     async def _option_state_before(self, handle: ElementHandle) -> Optional[Dict[str, Any]]:
         """클릭 직전, 누를 그 노드(_clicked_node — 이미 잡은 정체, css 재조회 없음)가 소유 listbox 가 확정된 ARIA option 이면
         그 상태를 읽고 원본 option·소유자를 그 문서의 격리 world 에 보관한다. 아니면·판독 불가면 None(기존 판정 그대로).
 
-        관찰 role 이 option 이거나 selector 대상(role '' — 내부 handle 은 role 을 모른다)일 때만 읽는다 — 그 밖 click 은 왕복 0."""
+        관찰 role 이 option 이거나 selector 대상(role '' — 내부 handle 은 role 을 모른다)일 때만 읽는다 — 그 밖 click 은 왕복 0.
+        R2: role '' 이면 그 노드를 결속할 때 이미 받은 속성(_note_option_kind)으로 먼저 거른다 — 확실히 option 이 아니면 왕복 0.
+        기록이 없으면(결속이 describeNode 를 거치지 않은 경로) 격리 판독이 정한다."""
         clicked = self.__dict__.get("_clicked_node")
-        if clicked is None or str(getattr(handle, "role", "") or "").lower() not in _OPTION_CHECK_ROLES:
+        role = str(getattr(handle, "role", "") or "").lower()
+        if clicked is None or role not in _OPTION_CHECK_ROLES:
             return None
         cdp, frame_id, backend, loader = clicked
+        if not role and (self.__dict__.get("_option_seen") or {}).get((str(frame_id), int(backend)), None) is False:
+            return None
         nonce = int(self.__dict__.get("_option_nonce", 0)) + 1
         self._option_nonce = nonce
         group = _ISO_GROUP_GATE
@@ -5632,19 +5672,22 @@ class ActionDispatcher:
         """"confirmed"(선택 확인) / "unchanged"(확실한 불변) / "unknown"(판독 불가·대응 불명 — 기존 판정 유지).
 
         근거는 보관한 원본 option 의 정확한 aria-selected, 또는 확인된 소유 combobox 표시값과 option 이름의 **정확한** 일치뿐
-        (부분 문자열·유사도·괄호 삭제 같은 추측 없음). aria-selected 생략은 기본 미선택. 위젯이 통째로 사라졌으면(원본 option·
-        combobox 모두 문서 밖) 낡은 속성을 불변 근거로 쓰지 않는다."""
+        (부분 문자열·유사도·괄호 삭제 같은 추측 없음). aria-selected 생략은 기본 미선택.
+
+        R1: '확실한 불변'은 (a) 원본 option 이 **아직 연결된 채** 정확한 선택 근거가 그대로이거나, (b) 소유 combobox 의 정확한
+        선택 표시가 클릭 전과 같고 그 표시가 누른 option 과 다를 때뿐이다. 분리된 원본의 낡은 속성은 불변 근거가 아니다(가상
+        목록이 누른 행을 새 행으로 바꿔 끼우면 옛 행은 갱신되지 않는다) — 표시 대응도 모르면 unknown."""
         if not isinstance(post, dict):
             return "unknown"
         valid = (None, "true", "false")
         before, after = pre.get("sel"), post.get("sel")
-        live = bool(post.get("o_live") or post.get("c_live"))
+        o_live = post.get("o_live") is True
         if pre.get("multi"):
             if before not in valid or after not in valid:
                 return "unknown"
             if (before == "true") != (after == "true"):
                 return "confirmed"  # 생략→true, false→true, true→false(해제) 모두 그 항목의 실효 상태 변화
-            return "unchanged" if live else "unknown"
+            return "unchanged" if o_live else "unknown"
         if before == "true" or after == "true":
             return "confirmed"  # 재선택 포함
         name, d0, d1 = pre.get("name") or "", pre.get("display"), post.get("display")
@@ -5652,12 +5695,12 @@ class ActionDispatcher:
             return "confirmed"
         if pre.get("combo") and d0 != d1:
             return "unknown"  # 표시가 바뀌었지만 정확한 대응 없음(축약·가공 표시 등)
-        if not live or after not in valid:
+        if after not in valid:
             return "unknown"
-        if after == "false":
-            return "unchanged"
-        if d0 is not None and d0 == d1:
-            return "unchanged"
+        if o_live and after == "false":
+            return "unchanged"  # (a) 연결된 원본의 정확한 근거가 미선택 그대로
+        if post.get("c_live") is True and d0 is not None and d0 == d1 and d1 != name:
+            return "unchanged"  # (b) 소유자의 정확한 선택 표시가 그대로이고 누른 option 이 아님
         return "unknown"
 
     async def _option_unchanged(self, post: PostConditionResult) -> bool:
