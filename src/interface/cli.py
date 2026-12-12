@@ -50,9 +50,10 @@ def _build_parser() -> argparse.ArgumentParser:
     serve.add_argument(
         "--allow-domain",
         action="append",
-        default=[],
+        default=None,
         metavar="DOMAIN",
-        help="Egress 허용 도메인. 반복 지정 가능. 미지정 시 open_sandbox.",
+        help=("Egress 허용 도메인. 반복 지정 가능. 미지정 시 open_sandbox. "
+              "빈 값(--allow-domain \"\")은 허용 0개 — 전부 차단(strict)."),
     )
     serve.add_argument(
         "--pre-approve",
@@ -67,7 +68,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "자격증명 파일 경로 (dotenv 형식, 권한 0600 필수). "
             "type_text의 text가 등록된 키와 일치하면 실제 값으로 치환한다. "
-            "LLM에는 키 이름만 노출된다."
+            "LLM에는 키 이름만 노출된다. 입력을 허용할 출처를 파일에 "
+            "`origins=https://로그인.사이트` 한 행(쉼표로 여러 개)으로 적어야 한다."
+        ),
+    )
+    serve.add_argument(
+        "--secrets-any-origin",
+        action="store_true",
+        help=(
+            "--secrets 값을 출처 제한 없이 어느 페이지에나 입력한다(예전 동작, 명시 opt-in). "
+            "파일의 origins= 행과 함께 쓸 수 없다."
         ),
     )
     serve.add_argument(
@@ -393,15 +403,18 @@ def _cmd_tools(as_json: bool) -> int:
 def _cmd_serve(args: argparse.Namespace) -> int:
     from browser.serve_profile import ProfileError, ProfileInUseError
     from interface.mcp_server import run_stdio
+    from security.secrets import SecretsPolicyError
 
     try:
         asyncio.run(
             run_stdio(
                 mode=ExecutionMode(args.mode),
-                allowed_domains=tuple(args.allow_domain),
+                # WS-103 (#316): 생략은 None(open_sandbox) 그대로, 빈 값은 strict(허용 0개).
+                allowed_domains=None if args.allow_domain is None else tuple(args.allow_domain),
                 # WS-30: 파싱만 되고 전달되지 않던 결함 — 서버의 HITL 게이트까지 넘긴다.
                 pre_approved_actions=tuple(args.pre_approve),
                 secrets_path=args.secrets,
+                **({"secrets_any_origin": True} if getattr(args, "secrets_any_origin", False) else {}),
                 som_enabled=args.som_vision,
                 browser_mode=args.browser,
                 chrome_profile=(
@@ -444,6 +457,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     except ProfileError as exc:
         # R1 NB-2: 폴더·잠금 준비 실패(심볼릭 링크·권한 등)도 traceback 대신 한 줄 + exit 2.
         # 잠금을 못 잡았으니 서버는 뜨지 않았다(fail-closed).
+        print(f"agent-browser serve: 오류: {exc}", file=sys.stderr)
+        return 2
+    except SecretsPolicyError as exc:
+        # WS-103 (#317): --secrets 입력 허용 출처 누락·충돌·형식 오류 — 서버를 열기 전(파일을 읽는 단계)이다. 문구에는
+        # 파일 원문(값·출처)이 없고 고치는 법만 있다.
         print(f"agent-browser serve: 오류: {exc}", file=sys.stderr)
         return 2
     return 0
@@ -541,6 +559,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 validate_workspace(args.workspace)
             except WorkspaceNameError as exc:
                 parser.exit(2, f"agent-browser serve: 오류: --workspace: {exc}\n")
+        if getattr(args, "secrets_any_origin", False) and not args.secrets:
+            parser.exit(2, "agent-browser serve: 오류: --secrets-any-origin 은 --secrets PATH 와 함께 씁니다.\n")
         if getattr(args, "attach", False) and args.profile is None:
             parser.exit(2, "agent-browser serve: 오류: --attach 는 --profile NAME 과 함께 씁니다(같은 프로필끼리 붙는다).\n")
         if args.manual_site:

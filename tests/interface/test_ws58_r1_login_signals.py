@@ -306,7 +306,8 @@ async def test_credential_fill_in_iframe_records_frame_origin(scope_dns, root_ho
 
     with frame_site() as (port, requests):
         root, frame_origin = f"http://{root_host}:{port}", f"http://{frame_host}:{port}"
-        cred = Credential(domain=frame_host, username="synthetic-user", password="synthetic-frame-pass")
+        # WS-103 (#317): 기본 레코드는 https 443 만 — 이 시험의 실제 프레임 출처(http·임의 포트)를 레코드에 명시한다.
+        cred = Credential(domain=frame_host, username="synthetic-user", password="synthetic-frame-pass", origins=(frame_origin,))
         async with BrowserMCPServer(nav_settle=False, recipes=False, secrets=BoundSecrets(cred)) as server:
             await _open_frame(server, root, frame_host)
             obs = await server.call_tool("browser_observe_page", {})

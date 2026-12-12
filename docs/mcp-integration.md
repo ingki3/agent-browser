@@ -44,6 +44,19 @@ Claude Desktop 설정에서 방식을 고르려면 `args` 에 붙입니다(Claud
 
 `user-chrome` 은 Google Chrome 이 설치돼 있어야 하고 창이 뜹니다(화면 없는 서버에서는 `headless` 를 쓰십시오).
 
+## Egress 허용 목록과 자격증명 출처 (`--allow-domain`, `--secrets`, `--secrets-any-origin`, WS-103)
+
+| 옵션 | 기본값 | 의미 |
+| :--- | :--- | :--- |
+| `--allow-domain D`(반복) | 미지정 = open_sandbox | 지정하면 strict(그 도메인·하위 도메인만). 빈 값 `--allow-domain ""`·공백·쉼표뿐인 값은 허용 0개 = 전부 차단(루프백 포함) |
+| `--secrets PATH` | 없음 | dotenv 키 치환. 파일의 소문자 메타행 `origins=https://a.example,https://b.example:8443` 이 **필수** — 실제 입력 칸이 속한 문서의 출처가 목록에 정확히 있을 때만 입력 |
+| `--secrets-any-origin` | 끔 | 예전 동작(출처 제한 없음)을 명시적으로 켬. `origins=` 행과 동시에 쓰면 시작 오류 |
+
+- 서버 API(`create_server`·`BrowserMCPServer`·`EgressRuntime`)는 `allowed_domains` 생략·`None` 만 open_sandbox 이고, `[]`·`()`·`""` 는 전부 차단, 문자열 하나는 항목 하나입니다. 서버를 만들 때 불변 사본으로 보관하며, 브라우저 없는 경로(YouTube 검색의 호출 단위 프록시)도 같은 의미를 씁니다.
+- 출처 미지정·충돌·형식 오류는 서버가 열리기 전에 stderr 에 원문 없는 수정 안내를 쓰고 종료 코드 2 입니다. 거부된 입력은 `E_ELEMENT_NOT_INTERACTABLE`·`retry_safe: false`·`data.secret_resolved: false`·고정 문구입니다(자세한 판정 — iframe·`srcdoc`·리다이렉트·새 탭·문서 교체 — 은 [security.md](security.md#자격증명-다루기)).
+- **이전 방법**: 기존 MCP 설정의 `--secrets ./secrets.env` 는 파일 맨 위에 `origins=<로그인할 사이트 출처>` 한 행을 넣으면 그대로 씁니다. 당장 예전 동작이 필요하면 `args` 에 `"--secrets-any-origin"` 을 더합니다. `--allow-domain ""` 로 "전부 허용"을 기대하던 설정은 옵션을 빼십시오(이제 전부 차단).
+- **반영 시점**: 두 설정 모두 주 서버(`serve`)가 시작할 때 읽습니다 — 바꾸면 MCP 클라이언트에서 서버를 다시 시작하십시오. `serve --attach` 로 붙는 쪽은 먼저 뜬 주 서버의 허용 목록·저장소를 씁니다(붙는 쪽 값은 쓰이지 않음).
+
 ## 브라우저 언어 (`serve --locale <BCP47|none>`, WS-97 #293)
 
 기본 `ko-KR` — headless·영속 프로필(`--profile`)·on-demand(창 전환 뒤 다시 열기 포함)·human 모두 같은 값을 Playwright 컨텍스트 `locale` 로 줍니다(`navigator.language`·`Intl`·`Accept-Language: ko-KR`). 사용자의 실제 언어를 주는 것이라 위장이 아닙니다(UA·`navigator.webdriver` 불변). `--locale en-US` 처럼 BCP 47 꼴만 받고(형식이 틀리면 serve 가 시작을 거부), `--locale none` 이면 덮어쓰지 않습니다(Chromium 기본 `en-US`, `Accept-Language` 머리 없음 — 이전 headless 동작). `run` 명령도 같은 `--locale`(기본 ko-KR)이고, `login` 은 기본 ko-KR 입니다. `--browser user-chrome` 에는 쓰지 않습니다(사용자 Chrome 설정 그대로). 환경변수는 없습니다. 한계: [limitations.md](limitations.md).

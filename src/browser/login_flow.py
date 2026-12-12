@@ -31,7 +31,7 @@ from enum import Enum
 from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 
-from security.credentials import Credential, _host, _matches
+from security.credentials import Credential, credential_allows_url
 
 logger = logging.getLogger(__name__)
 
@@ -138,8 +138,9 @@ async def fill_login_fields(page: Any, cred: Credential, *, only_empty: bool = F
     only_empty=True: 비어 있고 포커스가 없는 칸만 채운다 — 사람이 입력 중인
     칸을 덮어쓰지 않으면서, 캡차 화면처럼 폼이 새로 그려져 비워진 칸을 되살린다.
     """
-    host = _host(page.url)
-    if not host or not _matches(host, cred.domain):
+    # WS-103 (#317): 디스패처 치환과 같은 레코드 의미(origins 생략 = https 443 + 점 경계 하위 도메인, 명시 = 그 출처만).
+    # 이 경로는 최상위 문서(page.url)의 칸만 채운다(page.fill) — 자동 제출·인계 동작은 그대로다.
+    if not credential_allows_url(cred, page.url):
         raise PermissionError(
             f"현재 페이지가 {cred.domain} 도메인이 아니라 자격증명을 입력하지 않습니다."
         )

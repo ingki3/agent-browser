@@ -234,7 +234,7 @@ async def type_password(server, text):
 async def test_credentials_fill_records_login_flow(site):
     from security.secrets import SecretStore
 
-    secrets = SecretStore({"SITE_PASSWORD": "synthetic-pass-58"})
+    secrets = SecretStore({"SITE_PASSWORD": "synthetic-pass-58"}, origins=(site.url,))  # WS-103: 입력 허용 출처
     async with BrowserMCPServer(nav_settle=False, recipes=False, secrets=secrets) as server:
         assert (await navigate(server, site.url + "/form")).success
         typed = await type_password(server, "SITE_PASSWORD")
@@ -247,7 +247,7 @@ async def test_credentials_fill_records_login_flow(site):
 async def test_credentials_fill_persists_with_profile(site, _isolated_profile_root):
     from security.secrets import SecretStore
 
-    secrets = SecretStore({"SITE_PASSWORD": "synthetic-pass-58"})
+    secrets = SecretStore({"SITE_PASSWORD": "synthetic-pass-58"}, origins=(site.url,))  # WS-103: 입력 허용 출처
     async with BrowserMCPServer(nav_settle=False, recipes=False, secrets=secrets, profile="ws58-p") as server:
         assert (await navigate(server, site.url + "/form")).success
         assert (await type_password(server, "SITE_PASSWORD")).success
