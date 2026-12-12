@@ -250,6 +250,37 @@ def _default_top_n() -> int:
 _DEFAULT_TOP_N = _default_top_n()
 #: 부모 PerceptionEngine.observe_page 가 force_full_tree 때 남기는 단계 이름(관측용, 같은 값).
 _FULL_TREE_STAGE = ("full_tree",)
+#: 재사용 대기 번호 상한(한 epoch 안 서로 다른 노드 수 — 넘으면 새 번호만).
+_SPARE_MAX = 4096
+
+
+#: 서버 경로 수집 스크립트 = 동결된 sanitizer.COLLECT_SCRIPT 에 실노드 표지(문서별 WeakMap 순번 + 문서 표지)만 덧붙인 것. 같은
+#: page.evaluate 한 번이라 왕복이 늘지 않는다(격리 world 별도 판독은 지연 예산 p50 +1ms 를 넘었다 — 보고서). 표지는 페이지
+#: world 에 있어 페이지가 흔들 수 있지만, 번호 유지 키는 역할·이름·testid·href 를 함께 비교하므로 흔들어도 같은 의미의 노드끼리만
+#: 번호가 이어지거나(재렌더와 같음) 새 번호가 될 뿐 — 보이는 의미가 다른 대상에 옛 번호가 가지 않는다.
+_TAG_SETUP = (
+    "const results = [];\n"
+    "  const __abK = Symbol.for('agent-browser.public-ids');\n"
+    "  let __abG = window[__abK];\n"
+    "  if (!__abG || !(__abG.w instanceof WeakMap) || typeof __abG.n !== 'string') {\n"
+    "    __abG = {n: Math.random().toString(36).slice(2) + Date.now().toString(36), w: new WeakMap(), i: 0};\n"
+    "    try { Object.defineProperty(window, __abK, {value: __abG, configurable: true}); } catch (e) {}\n"
+    "  }\n"
+    "  const __abT = (el) => { let k = __abG.w.get(el); if (k === undefined) { k = ++__abG.i; __abG.w.set(el, k); }\n"
+    "    return seq === 0 ? [__abG.n, k] : k; };"
+)
+
+
+def _tagged_collect_script() -> Optional[str]:
+    from perception.sanitizer import COLLECT_SCRIPT
+
+    head, push = "const results = [];", "results.push({\n        seq: seq++,"
+    if COLLECT_SCRIPT.count(head) != 1 or COLLECT_SCRIPT.count(push) != 1:
+        return None  # 수집 스크립트 모양이 바뀜 — 표지 없이(번호 유지 없음, 안전한 쪽)
+    return COLLECT_SCRIPT.replace(head, _TAG_SETUP).replace(push, "results.push({\n        __ab: __abT(el),\n        seq: seq++,")
+
+
+_TAGGED_COLLECT = _tagged_collect_script()
 
 
 def _engine_cls() -> Any:
@@ -272,24 +303,41 @@ class PublicPerceptionEngine(_engine_cls()):  # type: ignore[misc]
         self.id_keys: Dict[str, Any] = {}
         self.node_keys: Dict[str, Tuple[Any, Any]] = {}
         self._keys_in_flight: Optional[list] = None
+        #: 한 번도 공개되지 않은 후보 번호(잘림·패자·내부 관찰) — 같은 노드·같은 의미면 다시 쓴다(밖에 보인 적 없는 쌍이라
+        #: 다른 대상에 간 적이 없다). 번호 소모·예약 파일 쓰기를 줄인다. 공개된 적 있는 번호는 여기 오지 않는다.
+        self._spare: Dict[Any, str] = {}
+        self._ever_published: set = set()
 
     def bump_epoch(self, reason: str = "navigation") -> int:
         self.id_keys.clear()
         self.node_keys.clear()
+        self._spare.clear()
+        self._ever_published.clear()
         return super().bump_epoch(reason)
 
     def retain_only(self, ids: Any) -> None:
         """발행 때: 공개 id 밖 핸들·키를 지운다(이전 관찰에만 있던 id·잘린 id 가 엔진에 남지 않게)."""
         keep = set(ids)
+        self._ever_published |= keep
+        for eid in keep:
+            key = self.id_keys.get(eid)
+            if key is not None and self._spare.get(key) == eid:
+                self._spare.pop(key, None)
+        for eid, handle in list(self._handles.items()):
+            key = self.id_keys.get(eid)
+            if eid not in keep and key is not None and eid not in self._ever_published \
+                    and len(self._spare) < _SPARE_MAX:
+                self._spare[key] = eid
         for store in (self._handles, self.id_keys, self.node_keys):
             for eid in [k for k in store if k not in keep]:
                 store.pop(eid, None)
 
     async def observe_page(self, tab_id: Optional[str] = None, prune_top_n: int = _DEFAULT_TOP_N, force_full_tree: bool = False,
                            *, page: Any = None, cdp: Any = None, goal_keywords: Any = (),
-                           node_keyer: Any = None) -> Any:
-        """부모 관찰과 같은 단계(모듈 함수 collect·prune_async 를 그대로 — 패치 가능). node_keyer 가 있으면 프루닝 뒤
-        표시판을 만들기 **전에** 실노드 표지를 읽어 번호 유지에 쓴다."""
+                           tag_nodes: bool = False) -> Any:
+        """부모 관찰과 같은 단계(모듈 함수 collect·prune_async 를 그대로 — 패치 가능). tag_nodes(서버 경로)면 같은 수집
+        evaluate 에서 실노드 표지를 함께 받아, 표시판을 만들기 **전에** 번호 유지에 쓴다."""
+        from perception.sanitizer import parse_collection
         import time
 
         from perception import engine as eng
@@ -297,7 +345,15 @@ class PublicPerceptionEngine(_engine_cls()):  # type: ignore[misc]
         if page is None:
             raise ValueError("page 핸들이 필요합니다 (BrowserCore.get_active_page).")
         started = time.perf_counter()
-        sanitized = await eng.collect(page)
+        tags: Dict[int, Any] = {}
+        if tag_nodes and self.id_source is not None and _TAGGED_COLLECT is not None:
+            payload = await page.evaluate(_TAGGED_COLLECT)
+            for raw in (payload.get("elements") or []) if isinstance(payload, dict) else []:
+                if isinstance(raw, dict) and isinstance(raw.get("seq"), int):
+                    tags[raw["seq"]] = raw.get("__ab")
+            sanitized = parse_collection(payload)
+        else:
+            sanitized = await eng.collect(page)
         candidates = list(sanitized.elements)
         shadow_result = None
         if self.enable_shadow_pierce and cdp is not None:
@@ -312,13 +368,16 @@ class PublicPerceptionEngine(_engine_cls()):  # type: ignore[misc]
             scored = await eng.prune_async(candidates, top_n, goal_keywords)
         self._last_recovery = recovery
         keys = None
-        if node_keyer is not None and self.id_source is not None:
-            try:
-                keys = await node_keyer([s.element for s in scored])
-            except Exception as exc:  # noqa: BLE001 - 표지를 못 읽으면 전부 새 번호(재사용 없음 — 안전한 쪽)
-                logger.debug("노드 표지 판독 실패: %s", type(exc).__name__)
-                keys = None
-        self._keys_in_flight = list(keys) if keys is not None else None
+        head = tags.get(0)
+        if tags and isinstance(head, list) and len(head) == 2 and isinstance(head[0], str):
+            doc = head[0]  # 문서 표지는 첫 원소에만 싣는다(전송량) — 나머지는 순번만
+            tags[0] = head[1]
+            keys = []
+            for item in scored:
+                tag = tags.get(item.element.seq)
+                ok = isinstance(tag, int) and not isinstance(tag, bool) and tag > 0
+                keys.append((doc, tag) if ok else None)
+        self._keys_in_flight = keys
         try:
             result = self._build_result(sanitized, scored, shadow_result)
         finally:
@@ -345,7 +404,12 @@ class PublicPerceptionEngine(_engine_cls()):  # type: ignore[misc]
             element_id = reuse.get(key) if key is not None else None
             prev = self._handles.get(element_id) if element_id else None
             if element_id is None or element_id in used or prev is None or prev.group_path is not None:
-                element_id, prev = source.fresh(), None
+                element_id, prev = None, None
+                spare = self._spare.pop(key, None) if key is not None else None
+                if spare is not None and spare not in used and spare not in self._ever_published:
+                    element_id = spare  # 새 핸들 객체(옛 후보의 묶음 고정을 잇지 않는다 — 공개된 적 없는 번호)
+                if element_id is None:
+                    element_id = source.fresh()
             used.add(element_id)
             self.id_keys[element_id] = key
             observed.append(eng._to_observed(item, element_id))

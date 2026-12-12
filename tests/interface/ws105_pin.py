@@ -18,6 +18,7 @@ def pin_allocator(monkeypatch: Any) -> None:
 
     def reuse_map(self: Any, engine: Any) -> Any:
         self.allocator._next, self.allocator._end = 1, 1 << 60
+        getattr(engine, "_spare", {}).clear()
         return {}
 
     monkeypatch.setattr(public_ids.IdSource, "reuse_map", reuse_map)

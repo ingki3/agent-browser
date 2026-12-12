@@ -1918,23 +1918,6 @@ _OVERLAY_SIGNAL_TIMEOUT_S = 0.25
 #: WS-105: 외부 공개 관찰의 후보 핀(발행 때만 확정) — 관찰마다 새로 쓰는 디스패처 쪽 문서 핀 묶음.
 _OBSERVE_PIN_KEYS = ("_panel_heads", "_layer_extra", "_layer_handles", "_layer_ids", "_hidden_labels", "_hc_nonce",
                      "_overlay_nonce")
-#: WS-105: 관찰 후보 실노드 표지 — 관찰 문서의 격리 world 전역(페이지 world 가 닿지 않음)의 문서 표지 n 과 WeakMap 순번.
-_NODE_KEYS_JS = r"""((paths) => {
-  const K = '__abPublicIds';
-  let g = globalThis[K];
-  if (!g || !(g.w instanceof WeakMap) || typeof g.n !== 'string') {
-    g = {n: Math.random().toString(36).slice(2) + Date.now().toString(36), w: new WeakMap(), i: 0};
-    globalThis[K] = g;
-  }
-  return {n: g.n, k: paths.map((p) => {
-    if (!p) return 0;
-    let l; try { l = document.querySelectorAll(p); } catch (e) { return 0; }
-    if (l.length !== 1) return 0;
-    const el = l[0];
-    if (!g.w.has(el)) g.w.set(el, ++g.i);
-    return g.w.get(el);
-  })};
-})(__PATHS__)"""
 #: WS-94(#272): extract_all 격리 판독(항목·렌더 여부·오버레이 소속 한 번) 상한(초) — 넘으면 기준 호출 그대로.
 _EXTRACT_VIEW_TIMEOUT_S = 1.0
 #: WS-87(#222, 리뷰 B1): 실행 직전 '열린 모달 밖 대상' 신호(data.outside_modal)를 보는 요소 액션 — 신호만, 누름은 그대로.
@@ -7465,17 +7448,6 @@ class ActionDispatcher:
 
         return external_holder() is not None
 
-    async def _observe_node_keys(self, elements: Sequence[Any]) -> List[Any]:
-        """WS-105: 관찰 후보의 실노드 표지 — 관찰 문서의 격리 world WeakMap 순번(문서 표지 n 과 함께). css 경로가 정확히
-        한 노드에 맞을 때만, shadow·경로 없음은 None. 페이지 world 가 닿지 못한다."""
-        paths = ["" if getattr(e, "is_shadow", False) else str(getattr(e, "css_path", "") or "") for e in elements]
-        raw = await self._doc_isolated_eval(_NODE_KEYS_JS.replace("__PATHS__", json.dumps(paths, ensure_ascii=False)))
-        if not isinstance(raw, dict) or not isinstance(raw.get("n"), str) or not isinstance(raw.get("k"), list) \
-                or len(raw["k"]) != len(paths):
-            return [None] * len(paths)
-        n = raw["n"]
-        return [(n, k) if isinstance(k, int) and not isinstance(k, bool) and k > 0 else None for k in raw["k"]]
-
     async def _observe_body(self, action: ActionType, params: Dict[str, Any], page: Any) -> ActionResult:
         self.__dict__["_panel_heads"] = {}  # WS-82: 관찰마다 새 표(엔진이 핸들을 다시 매기기 전에 비운다)
         # WS-82(#198): 활성 오버레이 감지(격리 world). 꺼짐(없음·판독 실패)이면 엔진 호출·이하 전부 지금 바이트 그대로.
@@ -7490,8 +7462,7 @@ class ActionDispatcher:
             force_full_tree=full or overlay is not None,
             page=page,
             cdp=self.ctx.cdp,
-            **({"node_keyer": self._observe_node_keys} if getattr(self.ctx.engine, "id_source", None) is not None
-               else {}),
+            **({"tag_nodes": True} if getattr(self.ctx.engine, "id_source", None) is not None else {}),
         )
         # WS-62: 쌍둥이 묶음(두 달 달력·상품 행)이 있을 때만 data.repeated — 없으면 키도 없다(기존 바이트 그대로).
         # R12: 핸들 고정(group_path·group_heading)은 v1.16.0 원문만 쓴다(표시 블록은 버림). data.repeated 는 R4~R6 형성 —
