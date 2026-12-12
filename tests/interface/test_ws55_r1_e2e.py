@@ -118,7 +118,7 @@ async def test_matrix_secret_reaches_real_tools(site):
 async def test_secretstore_type_text_registered_before_allowlisted_url(site):
     """검증 B1(base 통과 → WS-55 HEAD 실패였던 SecretStore 건)."""
     value = "SYNTHtypedSecret55"
-    store = SecretStore({"X-VERIFY55": value})
+    store = SecretStore({"X-VERIFY55": value}, origins=(site,))  # WS-103: 입력 허용 출처(이 시험 사이트)
     async with BrowserMCPServer(headless=True, nav_settle=False, secrets=store,
                                 pre_approved_actions=("type_text:*",)) as s:
         typed = await _type_into(s, site, "/form", "X-VERIFY55")

@@ -6,7 +6,7 @@
 
 **예산 강제 차단** — 태스크당 $0.75 / 100,000토큰 / 30스텝 중 하나라도 넘으면 호출 자체를 막습니다. 경고가 아니라 차단이며, 응답을 받고 확인하면 이미 과금된 뒤라 호출 **전에** 검사합니다.
 
-**Egress 차단** — allowlist 밖 도메인으로의 요청을 막습니다(`--allow-domain` 미지정이면 공개 주소는 모두 허용). `serve`·`run` 모두 같은 정책이며, 브라우저는 127.0.0.1 무작위 포트의 **검증 프록시**로만 나갑니다. 프록시가 요청마다(리다이렉트 매 홉, 서비스워커, WebSocket 포함) 호스트를 판정하고, 도메인은 해석된 IP **전부**를 검사한 뒤 검사한 그 IP 로만 접속합니다(DNS 재바인딩 방지). HTTPS 는 `CONNECT` 터널만 하고 TLS 를 열어 보지 않습니다.
+**Egress 차단** — allowlist 밖 도메인으로의 요청을 막습니다(`--allow-domain` 미지정이면 공개 주소는 모두 허용 — open_sandbox. WS-103: 빈 값 `--allow-domain ""`·서버 API 의 `allowed_domains=[]`·`()`·`""`·공백·쉼표뿐인 값은 **허용 0개 = 전부 차단**(strict, 루프백 `localhost`·`127.0.0.1` 포함)이고, open_sandbox 는 CLI 미지정과 API 생략·`None` 뿐입니다. 문자열 하나는 항목 하나입니다(`allowed_domains="a.test"` = `("a.test",)`). `serve`·`run` 모두 같은 정책이며, 브라우저는 127.0.0.1 무작위 포트의 **검증 프록시**로만 나갑니다. 프록시가 요청마다(리다이렉트 매 홉, 서비스워커, WebSocket 포함) 호스트를 판정하고, 도메인은 해석된 IP **전부**를 검사한 뒤 검사한 그 IP 로만 접속합니다(DNS 재바인딩 방지). HTTPS 는 `CONNECT` 터널만 하고 TLS 를 열어 보지 않습니다.
 
 | 대역 | 기본 | 여는 옵션 |
 | :--- | :--- | :--- |
@@ -63,6 +63,7 @@ agent-browser session remove naver                # 삭제
 
 ```bash
 cat > secrets.env <<'EOF'
+origins=https://login.example.com
 X-LOGIN=myaccount
 X-PASSWORD=실제비밀번호
 EOF
@@ -70,6 +71,17 @@ chmod 600 secrets.env        # 0600이 아니면 기동을 거부합니다
 
 agent-browser serve --secrets=./secrets.env
 ```
+
+**입력 허용 출처 (WS-103 — 이번 판부터 필수)** — 치환한 값은 **실제 입력 칸이 속한 문서의 출처**(scheme·host·포트)가 허용일 때만 입력합니다. 주소창 주소가 아니라 그 칸의 문서로 봅니다 — iframe 이면 그 프레임, `srcdoc`·`about:blank` 는 만든 부모의 출처를 물려받고, `data:`·sandbox 문서는 불투명 출처라 거부합니다. 출처는 페이지가 손댈 수 없는 격리 world 에서 읽고, 판정한 그 칸(노드)·그 문서에만 입력합니다 — clear·글자·줄바꿈·Enter 마다 같은 칸이 같은 문서에 붙어 있고 출처가 허용인지 다시 보며, 칸이 바뀌었거나 문서가 교체됐거나 출처를 확정할 수 없으면 보내지 않습니다(승인·레시피 재생·`browser_batch` 도 같은 기준).
+
+- `--secrets` 파일: 파일 전체에 적용하는 **소문자** 메타행 한 줄 `origins=https://one.example,https://two.example:8443`(정확한 출처 — 하위 도메인으로 넓히지 않고, 포트를 안 쓰면 https 443·http 80). 메타행은 치환 키가 아니고, 대문자 `ORIGINS=` 는 예전처럼 평범한 키입니다.
+- 예전처럼 출처 제한 없이 입력하려면 `serve --secrets ./secrets.env --secrets-any-origin` 을 명시합니다(파일에 `origins=` 가 있으면 함께 쓸 수 없음).
+- 출처 미지정(메타행도 opt-in 도 없음)·`origins=` 빈 값·행 중복·항목 중복·형식 오류(경로 `/`·쿼리·조각·사용자 정보·`http(s)` 아닌 scheme·끝점 `a.test.`·비 ASCII 호스트 — 국제화 도메인은 `xn--` punycode 로 적음·비표준 IPv4 `127.1`·`0x7f.0.0.1`)·opt-in 과 동시 지정이면 **서버가 열리기 전에** stderr 에 원문 없는 수정 안내를 쓰고 종료 코드 2 로 끝납니다(실행 중 조용히 거부하지 않음). 파일 없음·권한 오류는 예전 그대로입니다.
+- 파이썬 API: `SecretStore(값, origins=(...))` 또는 `SecretStore(값, any_origin=True)`, `SecretStore.from_env(prefix, origins=...)`/`any_origin=True` — 둘 다 없거나 둘 다 주면 `SecretsPolicyError`.
+- 도메인 레코드(`credentials.yaml`·`BoundSecrets`): `origins` 를 생략하면 **https + 포트 443** 과 그 도메인·점 경계 하위 도메인만 허용합니다(IP 도메인은 정확 일치만). 다른 포트·http 가 필요하면 그 레코드에 `origins: ["http://login.example.com:8080"]` 처럼 명시합니다(기본값을 대체하고, 각 항목은 정확한 출처이며 host 는 그 레코드 도메인 범위 안). 레코드는 도메인 최장 일치로 고르고, 출처가 맞지 않아도 부모 레코드로 대체하지 않습니다. `browser/login_flow` 의 직접 채우기도 같은 레코드 의미입니다.
+- 거부: `E_ELEMENT_NOT_INTERACTABLE`·`retry_safe: false`·`data.secret_resolved: false`·고정 문구(도메인·출처·값 원문 없음). 입력 호출을 하나라도 보낸 뒤 칸·문서가 바뀌어 멈춘 경우는 미입력으로 단정하지 않고 `reobserve_required: true` 이며 자동으로 다시 보내지 않습니다. 로그인 기록 장부는 입력이 성공했을 때만 갱신합니다.
+- **설정 반영 시점**: 파일은 주 서버(`serve`)가 시작할 때 한 번 읽습니다. 바꾸면 주 서버를 다시 띄우십시오. `serve --attach` 로 붙는 쪽은 먼저 뜬 **주 서버의 저장소·허용 목록**을 씁니다(붙는 쪽의 `--secrets`·`--allow-domain` 은 쓰이지 않습니다).
+- 이전 방법: 기존 `secrets.env` 맨 위에 `origins=<로그인할 사이트 출처>` 한 줄을 넣거나, 당장 예전 동작이 필요하면 `--secrets-any-origin` 을 붙입니다. 도메인 레코드를 http·다른 포트 사이트(로컬 개발 서버 등)에 쓰던 경우는 그 레코드에 `origins:` 를 적습니다.
 
 에이전트는 키 이름만 사용합니다.
 

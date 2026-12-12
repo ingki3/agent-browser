@@ -1449,6 +1449,21 @@ def _manual_process_default() -> Any:
 #: 자격증명으로 치환된 입력임을 사후조건 검증에 알리는 내부 표시.
 #: 치환된 params 사본에만 붙는다 — 결과에 실제 값을 싣지 않게 한다.
 _CONCEAL_KEY = "_conceal_value"
+#: WS-103 (#317): 출처에 묶인 비밀값으로 치환한 type_text — 입력 직전 실제 입력 노드 문서의 출처를 결속해 확인한다(사본에만).
+_SECRET_ORIGIN_KEY = "_secret_origin_bound"
+#: WS-103: 격리 world 에서 입력 노드의 연결·판독 문서 소속·소유 문서 실효 출처(srcdoc·blank 는 상속, data·sandbox 는 null).
+_SECRET_NODE_ORIGIN_FN = ("function () { var d = this.ownerDocument; var w = d && d.defaultView; "
+                          "return {c: this.isConnected === true, same: d === document, "
+                          "o: w ? String(w.origin) : null}; }")
+#: WS-103: 활성 문서의 실효 출처(격리 world).
+_SECRET_DOC_ORIGIN_EXPR = "String(self.origin)"
+_SECRET_ORIGIN_GROUP = "ab-secret-origin"
+#: WS-103: 출처 결속 거부(입력 전) — 고정 문구. 도메인·출처·값 원문을 싣지 않는다.
+SECRET_ORIGIN_REFUSAL_MESSAGE = ("자격증명은 허용된 도메인(출처)의 문서에서만 입력합니다. 이 입력 칸의 문서는 허용된 "
+                                 "출처가 아니거나 확인할 수 없어 입력하지 않았습니다.")
+#: WS-103: 입력 도중 중단 — 미입력으로 단정하지 않는다(재관찰, 자동 재전송 없음).
+SECRET_ORIGIN_ABORT_MESSAGE = ("자격증명 입력 도중 입력 칸이나 그 문서가 바뀌거나 허용된 도메인(출처)이 아니게 되어 "
+                               "중단했습니다. 일부가 입력됐을 수 있으니 다시 관찰하십시오(자동으로 다시 보내지 않습니다).")
 
 
 #: Playwright 키 이름 별칭.
@@ -3910,6 +3925,7 @@ class ActionDispatcher:
     ) -> ActionResult:
         """액션을 실행하고 `ActionResult`를 반환한다."""
         started = time.perf_counter()
+        self._secret_origin_refused = False  # WS-103: 이 dispatch 의 출처 결속 거부 여부(secret_resolved=false)
         # WS-30: 계약 키(trigger_element_id 등)를 디스패처 키로 맞춘다.
         params = normalize_action_params(action, params)
         refused = await self._manual_site_refusal(action, params)
@@ -3919,21 +3935,11 @@ class ActionDispatcher:
         if action is ActionType.TYPE_TEXT and secret_resolved is not True:
             # WS-55 R2: 입력 중 민감 판정 표시(_CONCEAL_KEY)를 사본에만 붙인다 — 호출자 params(트레이스)엔 남기지 않는다.
             params = dict(params)
-        if secret_resolved is True and not self._secret_allowed_here():
-            # 도메인에 묶인 자격증명(credentials.BoundSecrets)을 다른 사이트에서
-            # 쓰려 함 — 값도 키 이름도 입력하지 않고 실패한다.
-            result = self._result(
-                success=False,
-                action=action,
-                retry_safe=False,
-                error_code=ErrorCode.ELEMENT_NOT_INTERACTABLE,
-                error_message=(
-                    f"자격증명은 {self.ctx.secrets.domain} 도메인 페이지에서만 입력합니다. "
-                    "현재 페이지는 다른 도메인이라 입력하지 않았습니다."
-                ),
-            )
-            result.data["secret_resolved"] = False
-            return result
+        if secret_resolved is True and not await self._secret_allowed_here():
+            # 출처에 묶인 자격증명(BoundSecrets·origins= 저장소)을 허용되지 않은 출처의 문서에서 쓰려 함 — 값도 키 이름도
+            # 입력하지 않고 실패한다(WS-103: 고정 문구 — 도메인·출처 원문을 싣지 않는다). 실제 입력 노드의 문서 출처는
+            # 입력 직전에 다시 결속해 확인한다(_secret_origin_bind).
+            return self._secret_origin_refusal(action, partial=False)
         self._nav_info = {}
         self._post_key_deadline = None
         self._enter_reset()
@@ -4040,8 +4046,9 @@ class ActionDispatcher:
         )
         if secret_resolved is not None:
             # 호출자가 치환 성공 여부를 알 수 있어야 한다. 조용히 실패하면
-            # 사용자는 키 이름이 그대로 입력된 것을 눈치채지 못한다.
-            result.data["secret_resolved"] = secret_resolved
+            # 사용자는 키 이름이 그대로 입력된 것을 눈치채지 못한다. WS-103: 입력 직전 출처 결속에서 거부·중단했으면 False.
+            result.data["secret_resolved"] = (False if self.__dict__.get("_secret_origin_refused")
+                                              else secret_resolved)
         if CALL_OWNER.get() is None:
             # WS-98 (#257·#259): 서버 없이 디스패처를 직접 부르는 경로(run CLI) — 디스패처 끝 동기 최종 판정. 서버 호출은
             # public return 직전에 같은 판정을 한다(서버 꼬리 중의 이동까지 — 여기서 하면 기존 서버 판정 순서가 바뀐다).
@@ -4102,13 +4109,29 @@ class ActionDispatcher:
             return None
         return {"role": str(handle.role or ""), "name": str(handle.name or "")}
 
-    def _secret_allowed_here(self) -> bool:
-        """현재 페이지에서 치환된 값을 입력해도 되는가.
+    def _secret_origin_required(self) -> bool:
+        """WS-103 (#317): 치환 값의 입력 출처를 확인해야 하는 해석기인가 — BoundSecrets·origins 를 가진 SecretStore.
 
-        도메인에 묶이지 않은 해석기(기존 `SecretStore`, `--secrets` 파일)는
-        제한이 없다 — 하위 호환. `allowed_for`가 있으면 그것을 따른다.
+        any_origin(명시 opt-in) 저장소는 False(예전 동작 그대로)."""
+        return getattr(self.ctx.secrets, "origin_bound", False) is True
+
+    async def _secret_allowed_here(self) -> bool:
+        """지금 대상 문서(활성 frame)에서 치환된 값을 입력해도 되는가 — 입구 판정(부작용 전).
+
+        WS-103: 주소 문자열이 아니라 그 문서의 실효 출처(격리 world ``self.origin`` — srcdoc·about:blank 는 상속,
+        data:·sandbox 는 null)로 판정한다. 못 읽으면 허용하지 않는다(fail-closed). 실제 입력 노드의 소유 문서는
+        입력 직전 _secret_origin_bind 가 다시 본다. origin_bound 가 없고 allowed_for 만 있는 해석기는 예전처럼 주소로.
         """
-        check = getattr(self.ctx.secrets, "allowed_for", None)
+        store = self.ctx.secrets
+        if self._secret_origin_required():
+            try:
+                origin = await self._active_doc_origin()
+            except Exception:  # noqa: BLE001 — 의도된 fail-safe: 출처를 못 읽음 = 입력하지 않는다
+                return False
+            return bool(store.allowed_origin(origin)) if origin is not None else False
+        if getattr(store, "origin_bound", None) is not None:
+            return True  # any_origin(명시 opt-in) — 예전 동작
+        check = getattr(store, "allowed_for", None)
         if check is None:
             return True
         try:
@@ -4117,6 +4140,100 @@ class ActionDispatcher:
             # 의도된 fail-safe(WS-48 점검): URL 을 못 읽으면 비밀 치환을 허용하지 않는다(fail-closed).
             return False
         return bool(check(url))
+
+    async def _active_doc_origin(self) -> Optional[str]:
+        """지금 대상 문서(최상위 또는 switch_frame 한 프레임)의 실효 출처 직렬화 — 격리 world 판독. 못 정하면 None."""
+        world = await self._select_frame_world()
+        if world is None:
+            return None
+        cdp, frame_id, _ = world
+
+        async def run(context_id: int) -> Any:
+            return await cdp.send("Runtime.evaluate", {
+                "expression": _SECRET_DOC_ORIGIN_EXPR, "contextId": context_id, "returnByValue": True})
+
+        res = await self._in_gate_world(cdp, frame_id, run)
+        if not isinstance(res, dict) or res.get("exceptionDetails"):
+            return None
+        value = (res.get("result") or {}).get("value")
+        return value if isinstance(value, str) else None
+
+    def _secret_origin_refusal(self, action: ActionType, *, partial: bool) -> ActionResult:
+        """WS-103: 출처 결속 거부 결과 — 고정 문구(도메인·출처·값 원문 없음), retry_safe=false, secret_resolved=false.
+
+        partial(이미 이 칸에 입력 호출을 하나라도 보낸 뒤의 중단): 미입력으로 단정하지 않고 재관찰을 요구한다(자동 재전송
+        없음)."""
+        self._secret_origin_refused = True
+        result = self._result(
+            success=False,
+            action=action,
+            retry_safe=False,
+            error_code=ErrorCode.ELEMENT_NOT_INTERACTABLE,
+            error_message=SECRET_ORIGIN_ABORT_MESSAGE if partial else SECRET_ORIGIN_REFUSAL_MESSAGE,
+            reobserve_required=partial,
+        )
+        result.data["secret_resolved"] = False
+        return result
+
+    def _secret_origin_ok(self, state: Any) -> bool:
+        """격리 world 판독(_SECRET_NODE_ORIGIN_FN) — 연결됨·판독 문서 소속·허용 출처일 때만 True."""
+        if not isinstance(state, dict) or state.get("c") is not True or state.get("same") is not True:
+            return False
+        origin = state.get("o")
+        return isinstance(origin, str) and bool(self.ctx.secrets.allowed_origin(origin))
+
+    async def _secret_origin_bind(self, action: ActionType, handle: ElementHandle, target: Any,
+                                  fixed: bool) -> Tuple[Any, Tuple[Any, str, int, str]]:
+        """WS-103 (#317): 첫 부작용 전 — 실제 입력할 노드를 고정하고, 그 노드의 소유 문서 실효 출처를 격리 world 에서 읽어
+        판정한다. 반환 (고정 노드, (CDP 세션, frameId, backendNodeId, loaderId)) — 뒤의 모든 입력 호출은 이 노드로만 보내고
+        호출마다 _secret_origin_recheck 로 같은 노드·같은 문서·허용 출처인지 다시 본다.
+
+        판정 노드는 css 후보 중 Playwright 고정 노드와 상자가 같은 격리 world 노드(_iso_on_target, need_box) — 두 상자 모두
+        페이지 JS 가 바꿀 수 없다. 결속·판독 불가·불투명·불허면 _TargetRefused(입력 없음)."""
+        node = target if fixed else await target.element_handle(timeout=5000)
+        # 판정 노드를 상자로 결속하려면 보여야 한다(입력 호출도 기다리는 조건 — 효과 없는 대기).
+        await node.wait_for_element_state("visible", timeout=5000)
+        css = getattr(handle, "css_path", "") or ""
+        try:
+            if not css:
+                raise RuntimeError("css 경로 없음")
+            state, ident = await self._iso_on_target(css, node, True, _SECRET_NODE_ORIGIN_FN, want_backend=True)
+            cdp, frame_id, backend, _ = ident
+            _, loader = await self._frame_loader(cdp, frame_id)
+        except Exception:  # noqa: BLE001 — 의도된 fail-safe: 결속·판독 불가 = 입력하지 않는다
+            raise _TargetRefused(self._secret_origin_refusal(action, partial=False)) from None
+        if not loader or not self._secret_origin_ok(state):
+            raise _TargetRefused(self._secret_origin_refusal(action, partial=False))
+        return node, (cdp, frame_id, int(backend), str(loader))
+
+    async def _secret_origin_recheck(self, ident: Tuple[Any, str, int, str]) -> bool:
+        """결속한 노드(backendNodeId)를 같은 문서(loaderId)의 격리 world 에서 다시 잡아 연결·소속·출처를 본다."""
+        cdp, frame_id, backend, loader = ident
+        group = _SECRET_ORIGIN_GROUP
+
+        async def run(context_id: int) -> Any:
+            try:
+                found = await cdp.send("DOM.resolveNode", {"backendNodeId": backend, "executionContextId": context_id,
+                                                           "objectGroup": group})
+                object_id = (found.get("object") or {}).get("objectId")
+                if not object_id:
+                    return None
+                called = await cdp.send("Runtime.callFunctionOn", {
+                    "objectId": object_id, "functionDeclaration": _SECRET_NODE_ORIGIN_FN, "returnByValue": True})
+                if called.get("exceptionDetails"):
+                    return None
+                return (called.get("result") or {}).get("value")
+            finally:
+                try:
+                    await cdp.send("Runtime.releaseObjectGroup", {"objectGroup": group})
+                except Exception:  # noqa: BLE001 — 문서가 이미 바뀜: 무해
+                    pass
+
+        try:
+            state = await self._in_gate_world(cdp, frame_id, run, expect_loader=loader)
+        except Exception:  # noqa: BLE001 — 의도된 fail-safe: 문서 교체·판독 불가 = 보내지 않는다
+            return False
+        return self._secret_origin_ok(state)
 
     def _resolve_secret(
         self, action: ActionType, params: Dict[str, Any]
@@ -4158,6 +4275,9 @@ class ActionDispatcher:
         # 사후조건 검증이 값을 결과에 싣지 않도록 표시한다. 사본에만 붙으므로
         # 호출자의 params(트레이스)에는 나타나지 않는다.
         resolved_params[_CONCEAL_KEY] = True
+        if self._secret_origin_required():
+            # WS-103: 입력 직전 실제 입력 노드 문서의 출처 결속이 필요하다(_send_to_target). 사본에만.
+            resolved_params[_SECRET_ORIGIN_KEY] = True
         return resolved_params, True
 
     async def _dispatch_inner(
@@ -6920,6 +7040,8 @@ class ActionDispatcher:
         # clear·글자 사이) 동안 페이지가 목록 사이트로 바뀌었을 수 있다. 관문과 그 호출 사이에는 (R4: 결속 확인 CDP 왕복
         # 하나 말고는) await 가 없다.
         fk: Dict[str, Any] = {"force": True} if bind is not None else {}
+        #: WS-103 (#317): 출처에 묶인 비밀값 입력의 결속(고정 노드의 격리 world 정체·문서) — 관문마다 다시 본다.
+        secret_bind: Dict[str, Any] = {}
 
         async def guard(act: ActionType, prm: Dict[str, Any]) -> None:
             # WS-85 R1 (검증 B2): 게이트 판정 뒤 대상 문서가 바뀌었으면(이동 시작·loaderId) 보내지 않는다 — 목록 관문·결속보다
@@ -6931,14 +7053,22 @@ class ActionDispatcher:
             await self._manual_guard(act, prm)
             if bind is not None:
                 await self._bind_or_gate(act, prm, target, bind)
+            if secret_bind:
+                # WS-103: 입력 호출 바로 앞 — 결속한 그 노드가 같은 문서에 붙어 있고 그 문서 출처가 허용인가. 아니면 보내지 않는다
+                # (앞서 관문을 통과한 입력 호출이 있었다면 일부 입력됐을 수 있어 중단·재관찰 모양).
+                if not await self._secret_origin_recheck(secret_bind["ident"]):
+                    raise _TargetRefused(self._secret_origin_refusal(act, partial=secret_bind["passed"] > 0))
+                secret_bind["passed"] += 1
 
         def sent() -> None:
             if progress is not None:
                 progress["sent"] = True
 
+        enter_fixed = fixed  # WS-103: 비밀값 결속으로 고정 노드가 돼도 Enter 재판정 조건은 원래 대상 종류 그대로
+
         async def before_enter() -> None:
             # WS-88 (#248 B4): 고정 노드(게이트 묶음)일 때만 — Enter 직전 같은 칸 재판정.
-            if fixed:
+            if enter_fixed:
                 await self._enter_recheck(action, handle, params, target)
 
         if action is ActionType.CLICK:
@@ -6970,6 +7100,12 @@ class ActionDispatcher:
         elif action is ActionType.TYPE_TEXT:
             # 치환된 값은 _resolve_secret에서 이미 params에 반영돼 있다.
             text = params.get("text", "")
+            if params.get(_SECRET_ORIGIN_KEY):
+                # WS-103 (#317): 첫 부작용 전 — 입력할 노드를 고정하고 그 소유 문서의 실효 출처로 판정한다. 이후 clear·글자·
+                # 개행·Enter 는 모두 이 노드로만, 관문(guard)마다 같은 노드·같은 문서·허용 출처를 다시 본다.
+                target, ident = await self._secret_origin_bind(action, handle, target, fixed)
+                fixed = True
+                secret_bind.update(ident=ident, passed=0)
             # WS-55 R2(검증 B1-R1): 민감 칸 판정은 이 액션의 **첫 부작용 전**(clear·focus·첫 input 이벤트 이전, 대상
             # 해석 직후)에 한다. clear 도 input 이벤트를 일으키므로 그 사이 페이지가 type 을 바꾸거나 노드를 교체하면
             # 최초의 password 정보가 사라진다. 한 번이라도 민감이면 액션 끝까지 유지(sticky)하고, 보수적으로

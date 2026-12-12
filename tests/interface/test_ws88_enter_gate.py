@@ -377,7 +377,8 @@ async def test_press_key_enter_after_secret_is_sensitive_like_type_text(site):
     from security.secrets import SecretStore
 
     async with BrowserMCPServer() as server:
-        server._dispatcher.ctx.secrets = SecretStore({"WS88_SYN_KEY": "SyntheticCedarValue"})  # noqa: SLF001 — 합성 값
+        server._dispatcher.ctx.secrets = SecretStore({"WS88_SYN_KEY": "SyntheticCedarValue"},  # noqa: SLF001 — 합성 값
+                                                     origins=(site.base,))  # WS-103: 입력 허용 출처
         await _call(server, ActionType.NAVIGATE, {"url": site.base + "/x_secret"})
         eid, epoch = await _target(server, "검색어 입력")
         a = await _call(server, ActionType.TYPE_TEXT, {"element_id": eid, "epoch": epoch, "text": "WS88_SYN_KEY",
@@ -428,7 +429,8 @@ async def test_concealed_mark_cleared_by_plain_replacement_only(site):
     from security.secrets import SecretStore
 
     async with BrowserMCPServer() as server:
-        server._dispatcher.ctx.secrets = SecretStore({"WS88_SYN_KEY": "SyntheticCedarValue"})  # noqa: SLF001 — 합성 값
+        server._dispatcher.ctx.secrets = SecretStore({"WS88_SYN_KEY": "SyntheticCedarValue"},  # noqa: SLF001 — 합성 값
+                                                     origins=(site.base,))  # WS-103: 입력 허용 출처
         await _secret_nav(server, site)
         typed, pos, _ = await _secret_enter(server, "검색어 입력", "WS88_SYN_KEY")
         assert typed.data.get("secret_resolved") is True and _blocked_secret(pos), (pos.error_code, pos.data)

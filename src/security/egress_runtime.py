@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from security.egress import EgressGuard, EgressPolicy
 from security.egress_proxy import EgressProxy, chromium_proxy_args
@@ -27,9 +27,30 @@ USER_CHROME_NOTICE = (
 )
 
 
+def normalize_allowed_domains(value: Optional[Union[str, Sequence[str]]]) -> Optional[Tuple[str, ...]]:
+    """허용 목록 설정의 단일 의미(WS-103 #316) — CLI·서버 API·runtime 이 함께 쓴다.
+
+    None(생략) → None = open_sandbox. 그 밖은 모두 strict: 문자열 하나는 항목 하나(``tuple('ab')`` 처럼 글자로 쪼개지
+    않는다), 각 항목은 앞뒤 공백을 뗀다. 공백·쉼표뿐인 항목은 버린다 — 그래서 ``[]``·``()``·``""``·``"  "``·``","``
+    는 허용 0개(전부 차단)다. 쉼표가 든 항목을 여러 도메인으로 늘리지 않는다. 결과는 불변 튜플(구성 때 사본).
+    """
+    if value is None:
+        return None
+    items = (value,) if isinstance(value, str) else tuple(value)
+    out = []
+    for item in items:
+        if not isinstance(item, str):
+            raise TypeError("allowed_domains 항목은 문자열이어야 합니다")
+        entry = item.strip()
+        if entry.replace(",", "").strip():
+            out.append(entry)
+    return tuple(out)
+
+
 @dataclass
 class EgressRuntime:
-    allowed_domains: Sequence[str] = ()
+    #: None = 미지정(open_sandbox). 명시 값(빈 목록 포함)은 strict — normalize_allowed_domains 참고.
+    allowed_domains: Optional[Sequence[str]] = None
     allow_private_network: bool = False
     block_loopback: bool = False
     #: user-chrome 여부 표시(호출부 호환). WS-47 R3 부터 모든 브라우저 경로의 프록시가 자격 없음 —
@@ -40,9 +61,11 @@ class EgressRuntime:
     proxy: Optional[EgressProxy] = field(default=None, init=False)
 
     def __post_init__(self) -> None:
+        domains = normalize_allowed_domains(self.allowed_domains)
+        self.allowed_domains = domains
         self.guard = EgressGuard(
-            allowed_domains=tuple(self.allowed_domains),
-            policy=EgressPolicy.STRICT if self.allowed_domains else EgressPolicy.OPEN_SANDBOX,
+            allowed_domains=domains or (),
+            policy=EgressPolicy.OPEN_SANDBOX if domains is None else EgressPolicy.STRICT,
             allow_loopback=not self.block_loopback,
             allow_private_network=self.allow_private_network,
         )

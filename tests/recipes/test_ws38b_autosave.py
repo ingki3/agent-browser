@@ -462,7 +462,7 @@ async def test_server_repeat_three_queries_one_recipe_then_new_session_runs(site
 async def test_server_password_and_secret_steps_never_saved(site, _isolated_profile_root):
     from security import SecretStore
 
-    secrets = SecretStore({"X-LOGIN": "realaccount77"})
+    secrets = SecretStore({"X-LOGIN": "realaccount77"}, origins=(site.base,))  # WS-103: 입력 허용 출처
     async with BrowserMCPServer(headless=True, profile="auto3", secrets=secrets) as srv:
         await call(srv, ActionType.NAVIGATE, url=site.url("/login"))
         obs = await observe(srv)

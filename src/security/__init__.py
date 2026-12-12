@@ -24,7 +24,7 @@ from security.hitl import (
     RiskLevel,
     classify_risk,
 )
-from security.secrets import SecretResolution, SecretsError, SecretStore
+from security.secrets import SecretResolution, SecretsError, SecretsPolicyError, SecretStore
 from security.masking import (
     MASK,
     MASK_RULES,
@@ -73,6 +73,7 @@ __all__ = [
     "has_redaction_mark",
     "SecretStore",
     "SecretsError",
+    "SecretsPolicyError",
     "SecretResolution",
     # HITL
     "HITLGate",

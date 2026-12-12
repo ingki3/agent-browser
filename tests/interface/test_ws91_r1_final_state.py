@@ -322,7 +322,8 @@ async def test_b4_press_key_enter_other_field_after_secret_keeps_after_enter(srv
 
     secret = "SyntheticCedarRiverWs91R1"
     caplog.set_level("DEBUG")
-    async with BrowserMCPServer(nav_settle=False, secrets=SecretStore({"WS91_R1_CANARY": secret})) as s:
+    async with BrowserMCPServer(nav_settle=False, secrets=SecretStore({"WS91_R1_CANARY": secret},
+                                                                      origins=(srv.base,))) as s:  # WS-103
         eid, epoch = await _target(s, srv.base + "/multi", "Memo")
         typed = await _call(s, ActionType.TYPE_TEXT, {"element_id": eid, "epoch": epoch, "text": "WS91_R1_CANARY"})
         assert typed.success and typed.data.get("secret_resolved") is True, typed.data

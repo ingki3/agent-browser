@@ -34,7 +34,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Sequence
 from weakref import WeakSet
 
 from playwright.async_api import Frame
@@ -232,7 +232,7 @@ class BrowserMCPServer(WorkspaceMixin, ToolsMixin, HitlMixin, ElicitMixin, Signa
         self,
         *,
         mode: ExecutionMode = ExecutionMode.UNATTENDED,
-        allowed_domains: tuple = (),
+        allowed_domains: Optional[Sequence[str]] = None,
         pre_approved_actions: tuple = (),
         headless: bool = True,
         secrets: Any = None,
@@ -303,7 +303,10 @@ class BrowserMCPServer(WorkspaceMixin, ToolsMixin, HitlMixin, ElicitMixin, Signa
         #: annotate_som=True에 E_FEATURE_NOT_IMPLEMENTED를 그대로 받는다.
         self.som_enabled = som_enabled
         self.mode = mode
-        self.allowed_domains = allowed_domains
+        # WS-103 (#316): None(생략)만 open_sandbox, 명시 값(빈 목록 포함)은 strict — 구성 때 불변 사본으로 보관한다.
+        from security.egress_runtime import normalize_allowed_domains
+
+        self.allowed_domains = normalize_allowed_domains(allowed_domains)
         self.pre_approved_actions = pre_approved_actions
         self.headless = headless
         self.headless_retry = bool(headless_retry)
@@ -483,7 +486,7 @@ def public_tool_error(exc: BaseException) -> RuntimeError:
 def create_server(
     *,
     mode: ExecutionMode = ExecutionMode.UNATTENDED,
-    allowed_domains: tuple = (),
+    allowed_domains: Optional[Sequence[str]] = None,
     pre_approved_actions: tuple = (),
     secrets: Any = None,
     som_enabled: bool = False,
@@ -647,9 +650,10 @@ def _server_instructions(recipes: bool) -> str:
 async def run_stdio(
     *,
     mode: ExecutionMode = ExecutionMode.UNATTENDED,
-    allowed_domains: tuple = (),
+    allowed_domains: Optional[Sequence[str]] = None,
     pre_approved_actions: tuple = (),
     secrets_path: Optional[str] = None,
+    secrets_any_origin: bool = False,
     som_enabled: bool = False,
     browser_mode: str = "headless",
     chrome_profile: Any = None,
@@ -677,10 +681,12 @@ async def run_stdio(
 
     secrets = None
     if secrets_path:
-        # 권한이 느슨하면 SecretsError로 기동을 거부한다(PRD 5.3).
+        # 권한이 느슨하면 SecretsError로 기동을 거부한다(PRD 5.3). WS-103 (#317): 입력 허용 출처(파일의 origins= 행)나
+        # 명시 opt-in(secrets_any_origin)이 없거나 충돌·형식 오류면 SecretsPolicyError — 서버를 열기 전이다(CLI 가 stderr
+        # 안내 + exit 2). 주 서버가 시작할 때 한 번 읽는다(파일을 바꾸면 주 서버를 다시 띄운다).
         from security import SecretStore
 
-        secrets = SecretStore.from_file(secrets_path)
+        secrets = SecretStore.from_file(secrets_path, any_origin=bool(secrets_any_origin))
 
     server, backend = create_server(
         mode=mode,
