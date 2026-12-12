@@ -1914,6 +1914,27 @@ class _NodeDetached(Exception):
 _OVERLAY_SIGNAL_ACTIONS = frozenset({ActionType.CLICK, ActionType.PRESS_KEY})
 #: 그 판독의 상한(초) — 넘으면 신호 없음(액션 결과는 그대로).
 _OVERLAY_SIGNAL_TIMEOUT_S = 0.25
+
+#: WS-105: 외부 공개 관찰의 후보 핀(발행 때만 확정) — 관찰마다 새로 쓰는 디스패처 쪽 문서 핀 묶음.
+_OBSERVE_PIN_KEYS = ("_panel_heads", "_layer_extra", "_layer_handles", "_layer_ids", "_hidden_labels", "_hc_nonce",
+                     "_overlay_nonce")
+#: WS-105: 관찰 후보 실노드 표지 — 관찰 문서의 격리 world 전역(페이지 world 가 닿지 않음)의 문서 표지 n 과 WeakMap 순번.
+_NODE_KEYS_JS = r"""((paths) => {
+  const K = '__abPublicIds';
+  let g = globalThis[K];
+  if (!g || !(g.w instanceof WeakMap) || typeof g.n !== 'string') {
+    g = {n: Math.random().toString(36).slice(2) + Date.now().toString(36), w: new WeakMap(), i: 0};
+    globalThis[K] = g;
+  }
+  return {n: g.n, k: paths.map((p) => {
+    if (!p) return 0;
+    let l; try { l = document.querySelectorAll(p); } catch (e) { return 0; }
+    if (l.length !== 1) return 0;
+    const el = l[0];
+    if (!g.w.has(el)) g.w.set(el, ++g.i);
+    return g.w.get(el);
+  })};
+})(__PATHS__)"""
 #: WS-94(#272): extract_all 격리 판독(항목·렌더 여부·오버레이 소속 한 번) 상한(초) — 넘으면 기준 호출 그대로.
 _EXTRACT_VIEW_TIMEOUT_S = 1.0
 #: WS-87(#222, 리뷰 B1): 실행 직전 '열린 모달 밖 대상' 신호(data.outside_modal)를 보는 요소 액션 — 신호만, 누름은 그대로.
@@ -6791,7 +6812,8 @@ class ActionDispatcher:
 
         nonce = secrets.token_hex(8)
         try:
-            raw = await self._doc_isolated_eval(ov.detect_expr(nonce))
+            keep = [self.__dict__["_overlay_nonce"]] if self.__dict__.get("_overlay_nonce") else []
+            raw = await self._doc_isolated_eval(ov.detect_expr(nonce, keep))
         except Exception as exc:  # noqa: BLE001 — 부가 처리: 꺼짐(관찰은 지금 그대로)
             logger.debug("오버레이 감지 실패: %s", type(exc).__name__)
             return None
@@ -6874,9 +6896,10 @@ class ActionDispatcher:
         keep = {els[i].element_id for i in final_idx} | {e.element_id for e in extras}
         store = getattr(engine, "_handles", None)
         if isinstance(store, dict):
-            for e in els:
-                if e.element_id not in keep:
-                    store.pop(e.element_id, None)
+            if not self._staged_observe():  # WS-105: 공개 후보는 활성 표가 누를 수 있는 id 를 정한다(핸들 유지)
+                for e in els:
+                    if e.element_id not in keep:
+                        store.pop(e.element_id, None)
             self.__dict__["_layer_handles"] = {e.element_id: store.get(e.element_id) for e in extras}
         added = [els[i] for i in final_idx if i >= n]
         if not added and not extras:
@@ -6914,6 +6937,12 @@ class ActionDispatcher:
         """WS-95a: 마지막 관찰의 추가 레이어 구성원 중 keep(응답에 실린 id)에 없는 것을 등록 해제(보이지 않는 살아 있는 id 0).
 
         크기 맞춤이 묶음을 더 뺄 때마다 다시 불린다 — 해제만 하므로(되살리지 않음) 여러 번 불려도 안전."""
+        from perception.public_ids import external_holder
+
+        holder = external_holder()
+        if holder is not None:
+            # WS-105: 공개 후보의 크기 맞춤 — 활성 표가 표시 id 만 공개한다(엔진 핸들은 지우지 않는다).
+            return
         extras = self.__dict__.get("_layer_extra") or []
         if not extras:
             return
@@ -6988,7 +7017,10 @@ class ActionDispatcher:
         try:
             targets, handles = hc.scan_targets(self.ctx.engine, elements)
             nonce = secrets.token_hex(8)  # R1 B1: 이 관찰의 노드 핀 묶음 식별(격리 world 전역)
-            expr = hc.scan_expr(targets, nonce)
+            # WS-105: 슬롯은 관찰마다 — 활성 공개 관찰의 슬롯(keep)만 남기고 정리한다.
+            keep = [self.__dict__["_hc_nonce"]] if self.__dict__.get("_hc_nonce") else []
+            self.__dict__["_hc_nonce"] = nonce
+            expr = hc.scan_expr(targets, nonce, keep)
             if self.ctx.root_page is None:
                 raw = await self.isolated_eval(expr)
             else:
@@ -7396,12 +7428,61 @@ class ActionDispatcher:
             return await self._dispatch_tab_control(action, params)
 
     async def _elementless_observe(self, action: ActionType, params: Dict[str, Any], page: Any) -> ActionResult:
-        """observe_page(WS-48 분해)."""
+        """observe_page(WS-48 분해).
+
+        WS-105: 외부 공개 관찰(최외곽 단건 호출)이면 이 관찰이 만든 문서 측 핀(패널 표제·레이어 추가 구성원·숨은 label·
+        nonce)은 **후보**로 발행 자리에 두고, 디스패처에는 직전 공개 관찰의 핀을 되돌려 둔다 — 서버가 발행할 때만 확정
+        (commit_observe_pins). 경쟁에서 진 관찰·취소된 관찰은 후보만 버린다(활성 핀 불변)."""
+        from perception.public_ids import external_holder
+
+        holder = external_holder()
+        if holder is None:
+            return await self._observe_body(action, params, page)
+        saved = {k: self.__dict__[k] for k in _OBSERVE_PIN_KEYS if k in self.__dict__}
+        try:
+            return await self._observe_body(action, params, page)
+        finally:
+            holder["pins"] = {k: self.__dict__.get(k) for k in _OBSERVE_PIN_KEYS}
+            holder["pins_owner"] = self
+            for k in _OBSERVE_PIN_KEYS:
+                if k in saved:
+                    self.__dict__[k] = saved[k]
+                else:
+                    self.__dict__.pop(k, None)
+
+    def commit_observe_pins(self, pins: Optional[Dict[str, Any]]) -> None:
+        """WS-105: 발행한 공개 관찰의 후보 핀을 활성으로(서버가 동기 발행 구간에서 부른다)."""
+        if not isinstance(pins, dict):
+            return
+        for k in _OBSERVE_PIN_KEYS:
+            if k in pins:
+                self.__dict__[k] = pins[k]
+
+    def _staged_observe(self) -> bool:
+        """WS-105: 지금 관찰이 외부 공개 후보인가 — 그러면 엔진 핸들을 등록 해제하지 않는다(누를 수 있는지는 활성 표가
+        정한다; 여기서 지우면 패자 관찰이 활성 공개 id 의 핸들을 지울 수 있다)."""
+        from perception.public_ids import external_holder
+
+        return external_holder() is not None
+
+    async def _observe_node_keys(self, elements: Sequence[Any]) -> List[Any]:
+        """WS-105: 관찰 후보의 실노드 표지 — 관찰 문서의 격리 world WeakMap 순번(문서 표지 n 과 함께). css 경로가 정확히
+        한 노드에 맞을 때만, shadow·경로 없음은 None. 페이지 world 가 닿지 못한다."""
+        paths = ["" if getattr(e, "is_shadow", False) else str(getattr(e, "css_path", "") or "") for e in elements]
+        raw = await self._doc_isolated_eval(_NODE_KEYS_JS.replace("__PATHS__", json.dumps(paths, ensure_ascii=False)))
+        if not isinstance(raw, dict) or not isinstance(raw.get("n"), str) or not isinstance(raw.get("k"), list) \
+                or len(raw["k"]) != len(paths):
+            return [None] * len(paths)
+        n = raw["n"]
+        return [(n, k) if isinstance(k, int) and not isinstance(k, bool) and k > 0 else None for k in raw["k"]]
+
+    async def _observe_body(self, action: ActionType, params: Dict[str, Any], page: Any) -> ActionResult:
         self.__dict__["_panel_heads"] = {}  # WS-82: 관찰마다 새 표(엔진이 핸들을 다시 매기기 전에 비운다)
         # WS-82(#198): 활성 오버레이 감지(격리 world). 꺼짐(없음·판독 실패)이면 엔진 호출·이하 전부 지금 바이트 그대로.
         overlay = await self._overlay_detect()
         if overlay is not None and not overlay["on"]:
             overlay = None
+        self.__dict__["_overlay_nonce"] = overlay["nonce"] if overlay is not None else None
         top_n = params.get("prune_top_n", 20)
         full = params.get("force_full_tree", False)
         observed = await self.ctx.engine.observe_page(
@@ -7409,6 +7490,8 @@ class ActionDispatcher:
             force_full_tree=full or overlay is not None,
             page=page,
             cdp=self.ctx.cdp,
+            **({"node_keyer": self._observe_node_keys} if getattr(self.ctx.engine, "id_source", None) is not None
+               else {}),
         )
         # WS-62: 쌍둥이 묶음(두 달 달력·상품 행)이 있을 때만 data.repeated — 없으면 키도 없다(기존 바이트 그대로).
         # R12: 핸들 고정(group_path·group_heading)은 v1.16.0 원문만 쓴다(표시 블록은 버림). data.repeated 는 R4~R6 형성 —
@@ -7420,7 +7503,8 @@ class ActionDispatcher:
         # WS-95a(#275): 관찰마다 새로 — 열린 레이어의 반환 안 된 구성원(extras)·레이어 구성원 id(묶음 우선순위).
         # R1(검증 B1): 이전 관찰의 extras 는 이 관찰 응답에 실리지 않는 한 해제 — 엔진이 방금 다시 매긴 id 는 새 핸들이라
         # 같은 객체(이전 관찰의 그 핸들)만 지운다. 누를 수 있는 id = 가장 최근 관찰 응답에 실린 id.
-        self._release_previous_layer_extras()
+        if not self._staged_observe():
+            self._release_previous_layer_extras()
         self.__dict__["_layer_extra"] = []
         self.__dict__["_layer_handles"] = {}
         self.__dict__["_layer_ids"] = None
@@ -7437,7 +7521,7 @@ class ActionDispatcher:
         layer_ids = self.__dict__.get("_layer_ids")
         repeated = await annotate_repeated(page, self.ctx.engine, list(observed.elements) + extras,
                                            **({"layer_ids": layer_ids} if layer_ids else {}))
-        if extras:
+        if extras and not self._staged_observe():
             self.release_layer_extras({e.element_id for e in observed.elements} | repeated_ids(repeated))
         await self._record_panel_heads(repeated, page)
         if repeated is not None:

@@ -36,6 +36,15 @@ from interface.mcp_server import (
 from test_run_cli import requires_chromium
 from ws29_helpers import code_from_banner
 
+
+@pytest.fixture(autouse=True)
+def _ws105_pinned_allocator(monkeypatch):
+    """WS-105: 공개 번호 할당원만 관찰마다 1 부터로 고정(바이트·골든 비교 — 번호 규칙은 test_ws105_id_lifecycle.py)."""
+    from ws105_pin import pin_allocator
+
+    pin_allocator(monkeypatch)
+
+
 GOLDEN = Path(__file__).parent / "golden" / "ws48_characterization.json"
 UPDATE = os.environ.get("WS48_UPDATE_GOLDEN") == "1"
 

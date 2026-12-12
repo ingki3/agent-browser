@@ -306,6 +306,10 @@ class ElicitMixin:
         refused = await self._refuse_before_validation(action, params, {})
         if refused is not None:
             return refused, None
+        # WS-105: 기다리는 동안 새 공개 관찰이 이 id 를 빼면(또는 문서가 바뀌면) 실행하지 않는다 — 활성 id 재검사.
+        refused = self._public_id_refusal(action, params)
+        if refused is not None:
+            return refused, None
         target = await self._gate_target(action, params)
         if isinstance(target, ActionResult):
             return target, None

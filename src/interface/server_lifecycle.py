@@ -235,10 +235,10 @@ class LifecycleMixin:
 
     async def _init_session(self) -> None:
         """컨텍스트·첫 탭·디스패처·Egress 가드·HITL 을 준비한다(세 방식 공통)."""
-        from perception import PerceptionEngine
+        from perception.public_ids import PublicPerceptionEngine
         from security import HITLGate
 
-        self._engine = PerceptionEngine()
+        self._engine = PublicPerceptionEngine()  # WS-105: 서버 경로 공개 번호(엔진 모듈은 동결)
         await self._wire_session()
         self._hitl = HITLGate(
             mode=self.mode, pre_approved_actions=self.pre_approved_actions
