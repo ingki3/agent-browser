@@ -7,7 +7,11 @@
   서버를 다시 띄워도 이어진다 — 같은 (id, epoch) 쌍을 다른 대상에 다시 주지 않는다. 예약이 안 되면(폴더를 못 씀) 프로세스
   안 난수 시작값으로 물러나고 stderr 에 알린다(확률적 완화 — 보고서에 한계로 적음).
 * 번호 유지(`IdSource.assign`): 직전 공개 표(활성 표)에 있던 id 이고, 같은 문서의 같은 실노드(격리 world WeakMap 표지)·같은
-  역할/이름/testid/href·묶음 고정 없음일 때만 그 번호를 다시 쓴다. 재진입·clone·의미 변경은 새 번호.
+  역할/이름/testid/href 일 때 그 번호를 다시 쓴다. 재진입·clone·의미 변경은 새 번호.
+* 묶음 신원(R1): 묶음은 번호를 매긴 **뒤** 계산되므로, 관찰 끝(`finalize_groups` — 반복 묶음 표시 블록을 만든 직후)에 각 id 의
+  (공개 묶음 소속·표제, 실행 고정 group_path·group_heading)을 그 번호가 처음 정해질 때 기록한 값과 비교한다. 다르면(묶음 밖→안,
+  표제·소속 변경) 그 관찰 안에서 새 번호로 바꾼다(`rename_observation`). 같으면 묶음 구성원(repeated 전용 포함)도 번호 유지.
+  번호 하나의 묶음 신원은 한 epoch 동안 바뀌지 않는다 — 공개 응답에서 보이는 의미가 다르면 옛 번호가 가지 않는다.
 * 활성 표(`WorkspaceIds`): 작업 공간마다. 최외곽 반환에서 가림·IPI·잘림·refit 을 모두 마친 응답의 표시 id(elements ∪
   repeated 구성원)만 동기 구간에서 한 번에 교체한다. 그 관찰 뒤 같은 작업 공간에 다른 dispatch 가 있었으면(경쟁에서 짐)
   교체하지 않는다.
@@ -17,6 +21,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import os
 import secrets
@@ -241,8 +246,13 @@ def visible_ids(data: Any) -> Optional[FrozenSet[str]]:
 # ------------------------------------------------------------------ 서버 경로 엔진
 
 #: 번호를 유지할 때 그대로 옮기는 핸들 칸(같은 객체를 고쳐 써서 그 객체를 쥔 노드 핀이 살아 있게).
-_REUSE_FIELDS = ("epoch", "role", "name", "css_path", "is_shadow", "backend_node_id", "host_path", "testid", "href",
-                 "group_path", "group_heading")
+#: R1: 묶음 실행 고정(group_path·group_heading)은 옮기지 않는다 — 유지한 핸들은 활성 공개 id 의 핸들이기도 해서, 이 관찰이 묶음
+#: 계산(repeated_v1160)을 다시 하기 전·진 관찰·취소된 관찰이 그 고정을 지우면 안 된다(묶음이 바뀌었으면 finalize_groups 가 새
+#: 번호로 떼어 낸다).
+_REUSE_FIELDS = ("epoch", "role", "name", "css_path", "is_shadow", "backend_node_id", "host_path", "testid", "href")
+#: 관찰 끝 묶음 신원 비교를 기다리는 관찰 수 상한(실패·취소로 끝나지 않은 것은 오래된 것부터 버린다).
+_OBS_INFO_MAX = 8
+_MISSING = object()
 
 
 def _default_top_n() -> int:
@@ -328,6 +338,10 @@ class PublicPerceptionEngine(_engine_cls()):  # type: ignore[misc]
         self._ever_published: set = set()
         #: id → 등록한 dispatch 순번(발행 때 그보다 뒤에 시작한 진행 중 후보의 핸들은 지우지 않는다)
         self._reg_seq: Dict[str, int] = {}
+        #: R1: id → 묶음 신원(공개 묶음 표시, group_path, group_heading) — 그 번호가 처음 정해질 때 기록, 이후 불변.
+        self.id_groups: Dict[str, Any] = {}
+        #: R1: id(관찰 결과) → (결과, [(id, 핸들, 유지 종류, 되돌림)]) — finalize_groups 가 꺼낸다.
+        self._obs_info: Dict[int, Tuple[Any, list]] = {}
 
     def _dispatch_seq(self) -> int:
         source = self.id_source
@@ -353,6 +367,8 @@ class PublicPerceptionEngine(_engine_cls()):  # type: ignore[misc]
         self._spare.clear()
         self._ever_published.clear()
         self._reg_seq.clear()
+        self.id_groups.clear()
+        self._obs_info.clear()
         return super().bump_epoch(reason)
 
     def retain_only(self, ids: Any, upto_seq: Optional[int] = None) -> None:
@@ -371,7 +387,7 @@ class PublicPerceptionEngine(_engine_cls()):  # type: ignore[misc]
             if eid not in keep and key is not None and eid not in self._ever_published \
                     and len(self._spare) < _SPARE_MAX:
                 self._spare[key] = eid
-        for store in (self._handles, self.id_keys, self.node_keys, self._reg_seq):
+        for store in (self._handles, self.id_keys, self.node_keys, self._reg_seq, self.id_groups):
             for eid in [k for k in store if k not in keep]:
                 store.pop(eid, None)
 
@@ -443,6 +459,8 @@ class PublicPerceptionEngine(_engine_cls()):  # type: ignore[misc]
         pending: Optional[Dict[Any, str]] = None
         used: set = set()
         observed = []
+        entries: list = []
+        stores = (self._handles, self.id_keys, self.node_keys, self._reg_seq)
         for idx, item in enumerate(scored):
             el = item.element
             raw = node_keys[idx] if node_keys is not None and idx < len(node_keys) else None
@@ -450,8 +468,9 @@ class PublicPerceptionEngine(_engine_cls()):  # type: ignore[misc]
             key = (node_key, el.role, el.name, bool(el.is_shadow), el.testid, el.href) if node_key else None
             element_id = reuse.get(key) if key is not None else None
             prev = self._handles.get(element_id) if element_id else None
-            if element_id is None or element_id in used or prev is None or prev.group_path is not None:
-                element_id, prev = None, None
+            kind = "published"
+            if element_id is None or element_id in used or prev is None:
+                element_id, prev, kind = None, None, None
                 spare = self._spare.pop(key, None) if key is not None else None
                 if spare is None and key is not None:
                     # 진행 중(아직 발행 전) 다른 후보가 같은 노드·같은 의미에 준 번호 — 동시 관찰 둘이 같은 번호를 보게.
@@ -460,9 +479,10 @@ class PublicPerceptionEngine(_engine_cls()):  # type: ignore[misc]
                         pending = self._pending_reuse(shown)
                     spare = pending.get(key)
                 if spare is not None and spare not in used and spare not in self._ever_published:
-                    element_id = spare  # 새 핸들 객체(옛 후보의 묶음 고정을 잇지 않는다 — 공개된 적 없는 번호)
+                    element_id, kind = spare, "unpublished"  # 새 핸들 객체(옛 후보의 묶음 고정을 잇지 않는다 — 공개된 적 없는 번호)
                 if element_id is None:
                     element_id = source.fresh()
+            undo = tuple(s.get(element_id, _MISSING) for s in stores) if kind is not None else None
             used.add(element_id)
             self.id_keys[element_id] = key
             self._reg_seq[element_id] = reg
@@ -479,13 +499,98 @@ class PublicPerceptionEngine(_engine_cls()):  # type: ignore[misc]
                 self.node_keys[element_id] = (node_key, handle)
             else:
                 self.node_keys.pop(element_id, None)
+            entries.append((element_id, handle, kind, undo))
         summary = eng._summarize(observed)
-        return ObserveResult(title=sanitized.title, url=sanitized.url, snapshot_epoch=self._epoch, elements=observed,
-                             axtree_summary=summary, token_count=eng.estimate_tokens(summary))
+        result = ObserveResult(title=sanitized.title, url=sanitized.url, snapshot_epoch=self._epoch, elements=observed,
+                               axtree_summary=summary, token_count=eng.estimate_tokens(summary))
+        info = self._obs_info
+        while len(info) >= _OBS_INFO_MAX:
+            info.pop(next(iter(info)))
+        info[id(result)] = (result, entries)
+        return result
+
+    def finalize_groups(self, token: Any, block: Any) -> Dict[str, str]:
+        """R1: 관찰 끝(반복 묶음 표시 블록을 만든 직후, 동기) — 이 관찰이 유지한 번호의 묶음 신원이 그 번호의 기록과 다르면 새 번호.
+        token = 이 관찰의 observe_page 결과(그 객체). 반환: {옛 id: 새 id}(바꾼 것만). 처음 정해진 번호는 신원을 기록한다."""
+        info = self._obs_info.pop(id(token), None)
+        source = self.id_source
+        if info is None or info[0] is not token or source is None:
+            return {}
+        shown = display_groups(block)
+        groups = self.id_groups
+        renamed: Dict[str, str] = {}
+        stores = (self._handles, self.id_keys, self.node_keys, self._reg_seq)
+        for eid, handle, kind, undo in info[1]:
+            sig = (shown.get(eid), handle.group_path, handle.group_heading)
+            known = groups.get(eid, _MISSING)
+            if known is _MISSING:
+                groups[eid] = sig
+                continue
+            if known == sig or kind is None:
+                continue
+            new = source.fresh()
+            moved = copy.copy(handle)
+            moved.element_id = new
+            nk = self.node_keys.get(eid)
+            self._handles[new] = moved
+            self.id_keys[new] = self.id_keys.get(eid)
+            self._reg_seq[new] = self._reg_seq.get(eid, 0)
+            if nk is not None and nk[1] is handle:
+                self.node_keys[new] = (nk[0], moved)
+            if self._handles.get(eid) is handle:  # 뒤 관찰이 그 자리를 다시 쓰지 않았으면 옛 번호 자리를 되돌린다
+                for store, old in zip(stores, undo or ()):
+                    if old is _MISSING:
+                        store.pop(eid, None)
+                    else:
+                        store[eid] = old
+                if kind == "published":
+                    # 유지한 핸들은 활성 공개 id 의 핸들 — 이 관찰의 묶음 계산이 덮은 고정을 그 번호의 기록으로 되돌린다.
+                    handle.group_path, handle.group_heading = known[1], known[2]
+            groups[new] = sig
+            renamed[eid] = new
+        return renamed
+
+
+def display_groups(block: Any) -> Dict[str, Tuple[str, Any]]:
+    """반복 묶음 표시 블록 → {구성원 id: ("g", 공개 묶음 표제 또는 None)}. 블록이 없으면 빈 dict(모두 묶음 밖)."""
+    out: Dict[str, Tuple[str, Any]] = {}
+    groups = block.get("groups") if isinstance(block, dict) else None
+    for g in groups if isinstance(groups, list) else ():
+        if not isinstance(g, dict):
+            continue
+        label = ("g", g.get("group"))
+        for m in g.get("members") or ():
+            if isinstance(m, dict) and isinstance(m.get("id"), str):
+                out[m["id"]] = label
+    return out
+
+
+def rename_observation(observed: Any, extras: List[Any], block: Any, renamed: Dict[str, str]) -> Tuple[Any, List[Any]]:
+    """R1: 관찰 안 id 바꾸기(묶음 신원이 바뀐 것) — elements·요약(새 결과 사본)·레이어 추가 구성원(사본)·묶음 블록(제자리)."""
+    from perception import engine as eng
+    from perception.repeated import HEADS_KEY
+
+    def swap(e: Any) -> Any:
+        new = renamed.get(e.element_id)
+        return e if new is None else e.model_copy(update={"element_id": new})
+
+    items = [swap(e) for e in observed.elements]
+    summary = eng._summarize(items)
+    observed = observed.model_copy(update={"elements": items, "axtree_summary": summary,
+                                           "token_count": eng.estimate_tokens(summary)})
+    if isinstance(block, dict):
+        for g in block.get("groups") or ():
+            for m in (g.get("members") if isinstance(g, dict) else None) or ():
+                if isinstance(m, dict) and m.get("id") in renamed:
+                    m["id"] = renamed[m["id"]]
+        heads = block.get(HEADS_KEY)
+        if isinstance(heads, dict):
+            block[HEADS_KEY] = {renamed.get(k, k): v for k, v in heads.items()}
+    return observed, [swap(e) for e in extras]
 
 
 __all__ = [
     "BLOCK_SIZE", "COUNTER_FILE", "IdAllocator", "IdSource", "LOST_RACE_MESSAGE",
     "NOT_CURRENT_MESSAGE", "PUBLIC_PREFIX", "PublicPerceptionEngine", "PublishedView", "WorkspaceIds", "call_depth", "external_holder",
-    "internal_holder", "internal_scope", "is_external", "outermost", "visible_ids",
+    "display_groups", "internal_holder", "internal_scope", "is_external", "outermost", "rename_observation", "visible_ids",
 ]

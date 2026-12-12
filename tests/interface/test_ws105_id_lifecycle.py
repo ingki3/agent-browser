@@ -30,6 +30,8 @@ from perception.repeated import repeated_ids
 
 from test_run_cli import requires_chromium
 
+import ws95_layer_pages as ws95
+
 pytestmark = requires_chromium
 
 #: 누르면 title·기록 배열에 남기고 자기 글자에 ' ok' 를 붙인다(사후조건이 효과로 보는 요소 상태 변화).
@@ -55,6 +57,11 @@ PAGES: Dict[str, str] = {
                              f'Hover{i:02}</button>' for i in range(12)),
     "/pay": HEAD + "<p id=out>wait</p><button id=pay onclick=\"window.hits.push('pay');out.textContent='paid';this.setAttribute('aria-pressed','true')\">주문 확정</button>"
             "<button id=open2 onclick=\"window.hits.push('open')\">열기</button>",
+    # R1: 두 달 달력(묶음 표제 p.tit / 표제 없는 div.tit) · 같은 이름 형제 두 개(구성 추가 역전)
+    "/hana_p": ws95.hana("p"),
+    "/hana_div": ws95.hana("div"),
+    "/pair": HEAD + "".join(f'<button id={i} onclick="document.title=this.id;window.hits.push(this.id);'
+                            f'this.textContent+=\' ok\'">View</button>' for i in ("aa", "bb")),
 }
 
 
@@ -601,3 +608,118 @@ async def test_concurrent_same_and_other_workspace(site):
             r = await call(b, "click", **arg(q, name))
             assert r.success, (r.error_code, r.error_message)
         assert await hits(p) == ["b2", "b4", "b8", "b9", "b10"]
+
+
+# ------------------------------------------------------------------ R1(검증 FAIL): 묶음 신원 · 같은 화면 역전 · 구성 추가 역전
+
+
+def _members(r: Any) -> List[Dict[str, Any]]:
+    """응답의 repeated 구성원 (묶음 표제, 구성원) 목록."""
+    data = wire(r)["data"]
+    return [(g.get("group"), m) for g in (data.get("repeated") or {}).get("groups", []) for m in g["members"]]
+
+
+def _foot(page: Any) -> Any:
+    return page.inner_text("#cal .foot .d")
+
+
+async def _open_calendar(b: BrowserMCPServer, p: Any) -> None:
+    assert (await call(b, "click", selector="#d1")).success
+    await p.wait_for_selector("#cal .foot .d")
+
+
+@pytest.mark.parametrize("mode", ["retain", "copy"])
+async def test_group_identity_change_issues_new_number(site, mode):
+    """P1: 한 달 보기(묶음 없음) → 두 달 보기(첫 표제도 바뀜). 묶음 밖이던 25일이 새 달 묶음의 구성원이 되면 공개 응답의
+    의미(묶음 표제)가 달라졌으므로 옛 번호를 잇지 않는다 — 같은 실노드(retain)든, 표지를 옮긴 clone(copy)이든. 옛 번호는 거부·효과 0."""
+    async with server(site, "/hana_p") as (b, p):
+        await _open_calendar(b, p)
+        await p.evaluate("document.querySelectorAll('.month')[1].style.display='none'")
+        a = await obs(b, force_full_tree=True)
+        eid = ids(a)["25"]
+        assert all(m["id"] != eid for _, m in _members(a)), "조건: 한 달 보기에서 25일은 묶음 밖"
+        await p.evaluate("""mode => {
+          const a = Array.from(document.querySelectorAll('.month')[0].querySelectorAll('a')).find(el => el.textContent === '25');
+          if (mode === 'copy') {
+            const t = window[Symbol.for('agent-browser.public-ids')];
+            const c = a.cloneNode(true); if (t) t.w.set(c, t.w.get(a)); a.replaceWith(c);
+          }
+          document.querySelector('.tit').textContent = '2027년 1월';
+          document.querySelectorAll('.month')[1].style.display = '';
+        }""", mode)
+        q = await obs(b, force_full_tree=True)
+        days = [(g, m["id"]) for g, m in _members(q) if m["name"] == "25"]
+        assert ("2027년 1월" in [g for g, _ in days]), days
+        assert eid not in [i for _, i in days], ("묶음 신원이 바뀐 대상에 옛 번호", days)
+        assert eid not in shown(q)
+        before = await _foot(p)
+        r = await call(b, "click", element_id=eid, epoch=a.snapshot_epoch)
+        assert refused(r), (r.error_code, r.error_message)
+        assert await _foot(p) == before
+        # 대조: 새 번호는 정상으로 눌린다(거짓 실패 0)
+        new = next(i for g, i in days if g == "2027년 1월")
+        ok = await call(b, "click", element_id=new, epoch=q.snapshot_epoch)
+        assert ok.success and await _foot(p) == "2027년 1월 25", (ok.error_message, await _foot(p))
+
+
+async def test_stable_group_keeps_numbers_on_reobserve(site):
+    """P2 기반: 같은 화면 재관찰 — 묶음(repeated 전용 구성원 포함) 번호가 그대로다."""
+    async with server(site, "/hana_div") as (b, p):
+        await _open_calendar(b, p)
+        a = await obs(b)
+        q = await obs(b)
+        first = {m["id"] for _, m in _members(a)}
+        assert first - {e["element_id"] for e in els(a)}, "조건: repeated 전용 구성원이 있어야 한다"
+        assert _members(a) == _members(q)
+        assert shown(a) == shown(q)
+
+
+def _december_25(r: Any) -> str:
+    return next(m["id"] for g in wire(r)["data"]["repeated"]["groups"] if len(g["members"]) == 31
+                for m in g["members"] if m["name"] == "25")
+
+
+async def test_same_screen_reversed_observations_both_succeed(site):
+    """P2: DOM 변경 없이 같은 작업 공간 관찰 둘이 역전돼도 둘 다 성공, 같은 번호가 같은 대상(repeated 전용 구성원 포함)."""
+    async with server(site, "/hana_div") as (b, p):
+        await _open_calendar(b, p)
+        await obs(b)
+        seen = _spy_candidates(b)
+        entered, release, original = await _park_robots(b)
+        pending = asyncio.create_task(obs_raw(b))
+        await asyncio.wait_for(entered.wait(), 10)
+        try:
+            q = await asyncio.wait_for(obs(b), 10)
+        finally:
+            release.set()
+            b._attach_robots = original
+        late = await asyncio.wait_for(pending, 10)
+        assert late.success, (late.error_code, late.error_message)
+        assert _december_25(late) == _december_25(q)
+        assert shown(late) == shown(q)
+        assert len(seen) == 2
+        r = await call(b, "click", element_id=_december_25(late), epoch=late.snapshot_epoch)
+        assert r.success, (r.error_code, r.error_message)
+        assert await _foot(p) == "2026년 12월 25", await _foot(p)
+
+
+async def test_added_only_reversal_loser_does_not_evict_winner(site):
+    """P3: 먼저 시작한 관찰(View 둘)이 늦게 끝났는데 그사이 New 가 더해진 화면을 승자가 발행 — 구성이 다르면(부분집합이어도) 늦은
+    쪽이 패자. 패자는 사용 가능한 id 를 주지 않고, 승자 표를 밀어내지 않는다(승자의 New 클릭 정상)."""
+    async with server(site, "/pair") as (b, p):
+        await obs(b)
+        entered, release, original = await _park_robots(b)
+        pending = asyncio.create_task(obs_raw(b))
+        await asyncio.wait_for(entered.wait(), 10)
+        try:
+            await p.evaluate("const c=aa.cloneNode(true); c.id='cc'; c.textContent='New'; document.body.append(c)")
+            q = await asyncio.wait_for(obs(b), 10)
+        finally:
+            release.set()
+            b._attach_robots = original
+        late = await asyncio.wait_for(pending, 10)
+        assert not late.success and late.reobserve_required, (late.success, late.error_message)
+        assert late.error_code is ErrorCode.TOCTOU_MISMATCH and "observation" not in (late.data or {})
+        r = await call(b, "click", **arg(q, "New"))
+        assert r.success, (r.error_code, r.error_message)
+        assert await p.title() == "cc"

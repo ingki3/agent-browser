@@ -7433,6 +7433,29 @@ class ActionDispatcher:
                 else:
                     self.__dict__.pop(k, None)
 
+    def _public_group_identity(self, token: Any, observed: Any, extras: List[Any], repeated: Any,
+                               data: Dict[str, Any]) -> Tuple[Any, List[Any]]:
+        """WS-105 R1: 묶음이 정해진 뒤(동기) — 유지한 번호의 묶음 신원(공개 묶음 표제·소속, 실행 고정)이 그 번호의 기록과 다르면
+        이 관찰 안에서 새 번호로 바꾼다(elements·묶음 블록·레이어 추가 구성원). 공개 번호 엔진이 아니면 그대로."""
+        finalize = getattr(self.ctx.engine, "finalize_groups", None)
+        renamed = finalize(token, repeated) if callable(finalize) else None
+        if not renamed:
+            return observed, extras
+        from perception.public_ids import rename_observation
+
+        observed, extras = rename_observation(observed, extras, repeated, renamed)
+        data["observation"] = observed.model_dump(mode="json")
+        if self.__dict__.get("_layer_extra"):
+            self.__dict__["_layer_extra"] = list(extras)
+        held = self.__dict__.get("_layer_handles")
+        if held:
+            self.__dict__["_layer_handles"] = {renamed.get(k, k): (self.ctx.engine.get_handle(renamed[k]) if k in renamed
+                                                                  else v) for k, v in held.items()}
+        layer_ids = self.__dict__.get("_layer_ids")
+        if layer_ids:
+            self.__dict__["_layer_ids"] = frozenset(renamed.get(k, k) for k in layer_ids)
+        return observed, extras
+
     def commit_observe_pins(self, pins: Optional[Dict[str, Any]]) -> None:
         """WS-105: 발행한 공개 관찰의 후보 핀을 활성으로(서버가 동기 발행 구간에서 부른다)."""
         if not isinstance(pins, dict):
@@ -7464,6 +7487,7 @@ class ActionDispatcher:
             cdp=self.ctx.cdp,
             **({"tag_nodes": True} if getattr(self.ctx.engine, "id_source", None) is not None else {}),
         )
+        token = observed  # WS-105 R1: 엔진이 이 관찰의 번호 유지 기록을 찾는 열쇠(오버레이 정렬이 사본을 만들기 전 객체)
         # WS-62: 쌍둥이 묶음(두 달 달력·상품 행)이 있을 때만 data.repeated — 없으면 키도 없다(기존 바이트 그대로).
         # R12: 핸들 고정(group_path·group_heading)은 v1.16.0 원문만 쓴다(표시 블록은 버림). data.repeated 는 R4~R6 형성 —
         # 관찰 정보 전용이라 핸들을 건드리지 않는다.
@@ -7492,6 +7516,7 @@ class ActionDispatcher:
         layer_ids = self.__dict__.get("_layer_ids")
         repeated = await annotate_repeated(page, self.ctx.engine, list(observed.elements) + extras,
                                            **({"layer_ids": layer_ids} if layer_ids else {}))
+        observed, extras = self._public_group_identity(token, observed, extras, repeated, data)
         if extras and not self._staged_observe():
             self.release_layer_extras({e.element_id for e in observed.elements} | repeated_ids(repeated))
         await self._record_panel_heads(repeated, page)

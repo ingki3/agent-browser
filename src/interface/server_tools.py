@@ -504,8 +504,12 @@ class ToolsMixin:
 
     @staticmethod
     def _same_as_active(table: Any, engine: Any, visible: Any) -> bool:
-        """역전 관찰의 표시 id 가 모두 지금 활성 표에 있고 엔진 핸들도 있는가(같은 번호 = 같은 대상)."""
-        return all(table.allows(engine, eid) and engine.get_handle(eid) is not None for eid in visible)
+        """역전 관찰이 지금 활성 표와 같은 화면인가 — 표시 id 집합이 **양방향으로 일치**하고(같은 번호 = 같은 대상, 번호는 대상·
+        묶음 신원에만 묶이고 재사용하지 않는다) 엔진 핸들도 있다. 한쪽에만 있는 id 가 있으면(추가·제거된 구성) 다른 화면 — 패자.
+        R1: 부분집합만 보면 항목이 추가되기만 한 화면에서 늦은 쪽이 승자 표를 작은 표로 밀어냈다."""
+        view = table.current(engine)
+        return view is not None and frozenset(visible) == view.ids and \
+            all(engine.get_handle(eid) is not None for eid in visible)
 
     @staticmethod
     def _publish_view(table: Any, engine: Any, visible: Any, seq: Optional[int] = None) -> None:
