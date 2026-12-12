@@ -24,7 +24,7 @@ import sys
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, FrozenSet, Iterable, Optional, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -270,18 +270,33 @@ _TAG_SETUP = (
     "    __abG = {n: Math.random().toString(36).slice(2) + Date.now().toString(36), w: new WeakMap(), i: 0};\n"
     "    try { Object.defineProperty(window, __abK, {value: __abG, configurable: true}); } catch (e) {}\n"
     "  }\n"
+    "  const __abL = [];\n"
     "  const __abT = (el) => { let k = __abG.w.get(el); if (k === undefined) { k = ++__abG.i; __abG.w.set(el, k); }\n"
-    "    return seq === 0 ? [__abG.n, k] : k; };"
+    "    __abL.push(k); };"
 )
 
 
 def _tagged_collect_script() -> Optional[str]:
+    """표지는 원소마다 칸을 붙이지 않고 문자열 하나('문서표지:순번,순번,…' — results 순서)로 싣는다(전송·파싱 비용)."""
     from perception.sanitizer import COLLECT_SCRIPT
 
-    head, push = "const results = [];", "results.push({\n        seq: seq++,"
-    if COLLECT_SCRIPT.count(head) != 1 or COLLECT_SCRIPT.count(push) != 1:
+    head, push, ret = "const results = [];", "results.push({\n        seq: seq++,", "    elements: results,\n"
+    if any(COLLECT_SCRIPT.count(x) != 1 for x in (head, push, ret)):
         return None  # 수집 스크립트 모양이 바뀜 — 표지 없이(번호 유지 없음, 안전한 쪽)
-    return COLLECT_SCRIPT.replace(head, _TAG_SETUP).replace(push, "results.push({\n        __ab: __abT(el),\n        seq: seq++,")
+    return (COLLECT_SCRIPT.replace(head, _TAG_SETUP)
+            .replace(push, "__abT(el);\n      " + push)
+            .replace(ret, ret + "    __ab: __abG.n + ':' + __abL.join(','),\n"))
+
+
+def _parse_tags(raw: Any, count: int) -> Optional[Tuple[str, List[int]]]:
+    """'문서표지:1,2,…' → (문서표지, [순번…]). 모양이 다르면 None(번호 유지 없음)."""
+    if not isinstance(raw, str) or ":" not in raw:
+        return None
+    doc, _, rest = raw.partition(":")
+    parts = rest.split(",") if rest else []
+    if not doc or len(parts) != count or not all(p.isdigit() for p in parts):
+        return None
+    return doc, [int(p) for p in parts]
 
 
 _TAGGED_COLLECT = _tagged_collect_script()
@@ -373,12 +388,17 @@ class PublicPerceptionEngine(_engine_cls()):  # type: ignore[misc]
         if page is None:
             raise ValueError("page 핸들이 필요합니다 (BrowserCore.get_active_page).")
         started = time.perf_counter()
-        tags: Dict[int, Any] = {}
+        tags: Dict[int, int] = {}
+        doc = None
         if tag_nodes and self.id_source is not None and _TAGGED_COLLECT is not None:
             payload = await page.evaluate(_TAGGED_COLLECT)
-            for raw in (payload.get("elements") or []) if isinstance(payload, dict) else []:
-                if isinstance(raw, dict) and isinstance(raw.get("seq"), int):
-                    tags[raw["seq"]] = raw.get("__ab")
+            raws = (payload.get("elements") or []) if isinstance(payload, dict) else []
+            parsed = _parse_tags(payload.pop("__ab", None) if isinstance(payload, dict) else None, len(raws))
+            if parsed is not None:
+                doc = parsed[0]
+                for raw, k in zip(raws, parsed[1]):
+                    if isinstance(raw, dict) and isinstance(raw.get("seq"), int):
+                        tags[raw["seq"]] = k
             sanitized = parse_collection(payload)
         else:
             sanitized = await eng.collect(page)
@@ -396,15 +416,11 @@ class PublicPerceptionEngine(_engine_cls()):  # type: ignore[misc]
             scored = await eng.prune_async(candidates, top_n, goal_keywords)
         self._last_recovery = recovery
         keys = None
-        head = tags.get(0)
-        if tags and isinstance(head, list) and len(head) == 2 and isinstance(head[0], str):
-            doc = head[0]  # 문서 표지는 첫 원소에만 싣는다(전송량) — 나머지는 순번만
-            tags[0] = head[1]
+        if doc is not None:
             keys = []
             for item in scored:
                 tag = tags.get(item.element.seq)
-                ok = isinstance(tag, int) and not isinstance(tag, bool) and tag > 0
-                keys.append((doc, tag) if ok else None)
+                keys.append((doc, tag) if tag else None)
         self._keys_in_flight = keys
         try:
             result = self._build_result(sanitized, scored, shadow_result)
