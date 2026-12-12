@@ -5676,7 +5676,10 @@ class ActionDispatcher:
 
         R1: '확실한 불변'은 (a) 원본 option 이 **아직 연결된 채** 정확한 선택 근거가 그대로이거나, (b) 소유 combobox 의 정확한
         선택 표시가 클릭 전과 같고 그 표시가 누른 option 과 다를 때뿐이다. 분리된 원본의 낡은 속성은 불변 근거가 아니다(가상
-        목록이 누른 행을 새 행으로 바꿔 끼우면 옛 행은 갱신되지 않는다) — 표시 대응도 모르면 unknown."""
+        목록이 누른 행을 새 행으로 바꿔 끼우면 옛 행은 갱신되지 않는다) — 표시 대응도 모르면 unknown.
+
+        R2(B2): 원본이 연결된 채 전후 모두 명시적 "false" 이고 표시가 클릭 전과 같으면, 표시가 이름과 같아도(동명 option 이
+        이미 선택돼 있음) unchanged 가 먼저다. 생략(None)은 명시적 false 가 아니라 이 규칙 밖이다(B1 — 문서화된 한계)."""
         if not isinstance(post, dict):
             return "unknown"
         valid = (None, "true", "false")
@@ -5691,6 +5694,8 @@ class ActionDispatcher:
         if before == "true" or after == "true":
             return "confirmed"  # 재선택 포함
         name, d0, d1 = pre.get("name") or "", pre.get("display"), post.get("display")
+        if o_live and before == "false" and after == "false" and d0 == d1:
+            return "unchanged"  # R2(B2): 연결 원본의 명시적 미선택 불변 + 표시 그대로 — 동명 option 의 표시 일치보다 우선
         if name and d1 is not None and d1 == name:
             return "confirmed"
         if pre.get("combo") and d0 != d1:
