@@ -298,15 +298,28 @@ def _tagged_collect_script() -> Optional[str]:
             .replace(ret, ret + "    __ab: __abG.n + ':' + __abL.join(','),\n"))
 
 
-def _parse_tags(raw: Any, count: int) -> Optional[Tuple[str, List[int]]]:
-    """'문서표지:1,2,…' → (문서표지, [순번…]). 모양이 다르면 None(번호 유지 없음)."""
+def _parse_tags(raw: Any, count: int) -> Optional[Tuple[str, List[str]]]:
+    """'문서표지:1,2,…' → (문서표지, [순번 글자…]) — 개수만 확인한다. 각 순번은 쓸 때(표시판에 오른 후보만 — `_tag_at`) 확인한다
+    (R1 지연: 전체 후보 수백 개를 매번 숫자로 바꾸지 않는다). 모양이 다르면 None(번호 유지 없음)."""
     if not isinstance(raw, str) or ":" not in raw:
         return None
     doc, _, rest = raw.partition(":")
     parts = rest.split(",") if rest else []
-    if not doc or len(parts) != count or not all(p.isdigit() for p in parts):
+    if not doc or len(parts) != count:
         return None
-    return doc, [int(p) for p in parts]
+    return doc, parts
+
+
+def _tag_at(raws: List[Any], parts: List[str], seq: Any) -> Optional[int]:
+    """수집 순번 seq 의 실노드 표지. 수집 스크립트는 results 를 seq 0,1,2… 순서로 쌓고 표지도 같은 순서라 seq 자리를 보되, 그 자리
+    원소의 seq 가 같을 때만 쓴다(아니면 None — 번호 유지 없음, 안전한 쪽)."""
+    if not isinstance(seq, int) or not 0 <= seq < len(parts):
+        return None
+    raw = raws[seq]
+    tag = parts[seq]
+    if not isinstance(raw, dict) or raw.get("seq") != seq or not tag.isdigit():
+        return None
+    return int(tag) or None
 
 
 _TAGGED_COLLECT = _tagged_collect_script()
@@ -404,17 +417,15 @@ class PublicPerceptionEngine(_engine_cls()):  # type: ignore[misc]
         if page is None:
             raise ValueError("page 핸들이 필요합니다 (BrowserCore.get_active_page).")
         started = time.perf_counter()
-        tags: Dict[int, int] = {}
+        raws: List[Any] = []
+        parts: List[str] = []
         doc = None
         if tag_nodes and self.id_source is not None and _TAGGED_COLLECT is not None:
             payload = await page.evaluate(_TAGGED_COLLECT)
             raws = (payload.get("elements") or []) if isinstance(payload, dict) else []
             parsed = _parse_tags(payload.pop("__ab", None) if isinstance(payload, dict) else None, len(raws))
             if parsed is not None:
-                doc = parsed[0]
-                for raw, k in zip(raws, parsed[1]):
-                    if isinstance(raw, dict) and isinstance(raw.get("seq"), int):
-                        tags[raw["seq"]] = k
+                doc, parts = parsed
             sanitized = parse_collection(payload)
         else:
             sanitized = await eng.collect(page)
@@ -435,7 +446,7 @@ class PublicPerceptionEngine(_engine_cls()):  # type: ignore[misc]
         if doc is not None:
             keys = []
             for item in scored:
-                tag = tags.get(item.element.seq)
+                tag = _tag_at(raws, parts, item.element.seq)
                 keys.append((doc, tag) if tag else None)
         self._keys_in_flight = keys
         try:
