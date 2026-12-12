@@ -406,7 +406,7 @@ async def test_after_enter_absent_for_sensitive_fields(site, probe, caplog):
     outs: List[Any] = []
     async with BrowserMCPServer(nav_settle=False) as s:
         d = s._dispatcher  # noqa: SLF001
-        d.ctx.secrets = SecretStore({"WS91_SYN_KEY": secret})
+        d.ctx.secrets = SecretStore({"WS91_SYN_KEY": secret}, origins=(site.base,))  # WS-103: 입력 허용 출처
         for path, name, text in (("/pw", "암호", secret), ("/plain", "메모", "WS91_SYN_KEY")):
             eid, epoch = await _target(s, site.base + path, name)
             # 서버(게이트) 경로 — 민감 칸 Enter 는 막힌다(after_enter 없음)

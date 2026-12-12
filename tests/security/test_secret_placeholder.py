@@ -44,12 +44,23 @@ requires_chromium = pytest.mark.skipif(
 )
 
 SECRET = "P@ssw0rd!RealSecret"
+#: WS-103 (#317): 합성 출처 — route 로 흉내 낸다(네트워크 없음).
+ORIGIN = "https://secrets.test"
+
+
+async def _allowed_page(context):
+    """허용 출처(ORIGIN)의 빈 문서 — set_content 는 그 문서 출처를 유지한다(예전 about:blank 는 불투명 출처)."""
+    await context.route(ORIGIN + "/**", lambda r: r.fulfill(body="<!doctype html>", content_type="text/html"))
+    page = await context.new_page()
+    await page.goto(ORIGIN + "/")
+    return page
 
 
 @pytest.fixture()
 def secrets_file():
     fd, path = tempfile.mkstemp(suffix=".env")
-    os.write(fd, f"X-LOGIN=myaccount\nX-PASSWORD={SECRET}\n".encode())
+    # WS-103: 입력 허용 출처 메타행(파일 전체). 디스패처 시험은 이 출처로 흉내 낸 문서(_allowed_page)에서 입력한다.
+    os.write(fd, f"origins={ORIGIN}\nX-LOGIN=myaccount\nX-PASSWORD={SECRET}\n".encode())
     os.close(fd)
     os.chmod(path, 0o600)
     yield path
@@ -129,14 +140,14 @@ def test_parser_skips_invalid_keys():
     """소문자·짧은 키는 우연한 일치를 막기 위해 등록하지 않는다."""
     store = SecretStore(SecretStore._parse(
         "lower=v\nAB=v\nGOOD_KEY=v\n# comment\nnoequals\n"
-    ))
+    ), origins=(ORIGIN,))
     assert store.is_key("GOOD_KEY")
     assert not store.is_key("lower")
     assert not store.is_key("AB")
 
 
 def test_parser_strips_quotes():
-    store = SecretStore(SecretStore._parse('X-QUOTED="value with space"\n'))
+    store = SecretStore(SecretStore._parse('X-QUOTED="value with space"\n'), origins=(ORIGIN,))
     assert store.resolve("X-QUOTED").value == "value with space"
 
 
@@ -160,7 +171,7 @@ async def test_dispatcher_substitutes_without_leaking(secrets_file):
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(headless=True)
         context = await browser.new_context()
-        page = await context.new_page()
+        page = await _allowed_page(context)
         await page.set_content(
             "<form><input id='p' type='password' placeholder='비밀번호'></form>"
         )
@@ -222,7 +233,7 @@ async def test_unregistered_key_reported_not_silent(secrets_file):
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(headless=True)
         context = await browser.new_context()
-        page = await context.new_page()
+        page = await _allowed_page(context)
         await page.set_content("<form><input id='p' type='text'></form>")
 
         engine = PerceptionEngine()
@@ -318,7 +329,7 @@ async def test_resolved_secret_never_appears_in_action_result(secrets_file, html
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(headless=True)
         context = await browser.new_context()
-        page = await context.new_page()
+        page = await _allowed_page(context)
         await page.set_content(html)
         engine = PerceptionEngine()
         cdp = await context.new_cdp_session(page)

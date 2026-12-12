@@ -180,7 +180,7 @@ async def test_q1_masked_href_is_not_navigable_but_element_click_follows(site, t
 
 @requires_chromium
 async def test_q2_typed_credentials_hidden_in_values_and_reflection(site, tmp_path):
-    store = SecretStore({"X-USER": USERV, "X-PASS": PASSV, "X-OTP": "482913"})
+    store = SecretStore({"X-USER": USERV, "X-PASS": PASSV, "X-OTP": "482913"}, origins=(site,))  # WS-103
     async with _server(tmp_path, secrets=store, pre_approved_actions=("type_text:*",)) as s:
         await s.call_tool("browser_navigate", {"url": f"{site}/login"})
         for field, key in [("user", "X-USER"), ("pw", "X-PASS"), ("note", "X-PASS"), ("otp", "X-OTP")]:
@@ -216,7 +216,7 @@ async def test_grade_fixtures_on_real_page(site, tmp_path):
 
 @requires_chromium
 async def test_batch_masked_names_ambiguous_and_registry_change_mid_batch(site, tmp_path):
-    store = SecretStore({"X-MID": "SYNTHmidValue77"})
+    store = SecretStore({"X-MID": "SYNTHmidValue77"}, origins=(site,))  # WS-103: 입력 허용 출처
     async with _server(tmp_path, secrets=store, pre_approved_actions=("click:*", "type_text:*")) as s:
         await s.call_tool("browser_navigate", {"url": f"{site}/twins"})
         secret_registry.register_secret_values(["SYNTHAAAA1111", "SYNTHBBBB2222"])
