@@ -463,11 +463,17 @@ class ToolsMixin:
         refused = self._error_result(action, ErrorCode.TOCTOU_MISMATCH, NOT_CURRENT_MESSAGE)
         refused.reobserve_required = True
         refused.retry_safe = True
+        if self._recipes is not None:
+            self._recipes.reset("failed")  # 기준에서 같은 id 가 실행 실패로 궤적을 끊던 것과 같게(실패에서 끊김)
         return refused
 
     def _publish_observation(self, action: Any, result: ActionResult) -> ActionResult:
-        """최외곽 외부 관찰의 발행(동기). 그 관찰 dispatch 뒤 같은 작업 공간에 다른 dispatch 가 없었을 때만 표시 id
-        (elements ∪ repeated 구성원)와 후보 핀을 한 번에 교체한다. 진 관찰은 사용 가능한 id 없이 기존 오류 + 재관찰."""
+        """최외곽 외부 관찰의 발행(동기 — 이 함수 안에 await 없음, 같은 이벤트 루프의 다른 발행과 겹치지 않는다).
+
+        세대 = 관찰 dispatch 순번. 이 관찰보다 **뒤에 dispatch 한 관찰이 이미 활성 표를 바꿨으면**(역전) 이 관찰의 표시 id 가
+        모두 그 활성 표에 같은 번호로 있을 때만(같은 대상 — 번호는 대상에만 묶이고 재사용하지 않는다) 이 응답의 표시 id 로
+        교체하고, 아니면 패자 — 사용 가능한 id 없이 기존 오류 + 재관찰. 사이에 관찰 아닌 호출만 있었으면 그대로 교체한다
+        (그 호출은 활성 표를 바꾸지 않는다; 이동으로 epoch 가 바뀌었으면 교체하지 않고 기존 epoch 거부가 맡는다)."""
         from perception.public_ids import LOST_RACE_MESSAGE, external_holder, outermost, visible_ids
 
         holder = external_holder()
@@ -478,24 +484,37 @@ class ToolsMixin:
         table = self._public_table()
         engine = self._engine
         owner = holder.get("pins_owner")
-        if holder["seq"] != table.seq or engine is None or (owner is not None and owner is not self._dispatcher):
+        seq = int(holder["seq"])
+        visible = visible_ids(result.data) or frozenset()
+        obs = result.data.get("observation") if isinstance(result.data, dict) else None
+        observed_epoch = obs.get("snapshot_epoch") if isinstance(obs, dict) else None
+        if engine is not None and observed_epoch is not None and observed_epoch != getattr(engine, "epoch", None):
+            return result  # 그 뒤 이동(epoch 증가) — 이 응답 id 는 기존 epoch 불일치 거부로 막힌다(표 교체 없음)
+        reversed_ = seq < table.published_seq
+        if engine is None or (owner is not None and owner is not self._dispatcher) or (
+                reversed_ and not self._same_as_active(table, engine, visible)):
             lost = self._error_result(ActionType.OBSERVE_PAGE, ErrorCode.TOCTOU_MISMATCH, LOST_RACE_MESSAGE)
             lost.reobserve_required = True
             lost.retry_safe = True
             return lost
-        self._publish_view(table, engine, visible_ids(result.data) or frozenset())
-        if owner is not None:
-            owner.commit_observe_pins(holder.get("pins"))
+        self._publish_view(table, engine, visible, seq)
+        if owner is not None and not reversed_:
+            owner.commit_observe_pins(holder.get("pins"))  # 역전(같은 대상)이면 승자가 확정한 핀을 그대로 둔다
         return result
 
     @staticmethod
-    def _publish_view(table: Any, engine: Any, visible: Any) -> None:
-        """활성 표 교체 + 엔진 핸들을 공개 id 로만 남긴다(보이지 않는 살아 있는 id 0 — 같은 작업 공간의 다른 후보는 이
-        시점에 진행 중일 수 없다: 패자는 어차피 발행하지 못하고, batch·재생은 직렬화 구간을 쥔다)."""
-        view = table.publish(engine, visible)
+    def _same_as_active(table: Any, engine: Any, visible: Any) -> bool:
+        """역전 관찰의 표시 id 가 모두 지금 활성 표에 있고 엔진 핸들도 있는가(같은 번호 = 같은 대상)."""
+        return all(table.allows(engine, eid) and engine.get_handle(eid) is not None for eid in visible)
+
+    @staticmethod
+    def _publish_view(table: Any, engine: Any, visible: Any, seq: Optional[int] = None) -> None:
+        """활성 표 교체 + 엔진 핸들을 공개 id 로만 남긴다(보이지 않는 살아 있는 id 0). 이 관찰보다 뒤에 dispatch 한 진행 중
+        후보의 핸들은 남긴다 — 그 후보가 발행하면 자기 표로 정리되고, 패자가 되면 다음 발행이 지운다."""
+        view = table.publish(engine, visible, seq)
         retain = getattr(engine, "retain_only", None)
         if callable(retain):
-            retain(view.ids)
+            retain(view.ids, upto_seq=max(int(seq or 0), table.published_seq) if seq is not None else None)
 
     def _publish_internal(self, scope: Dict[str, Any], payload: Any) -> None:
         """서버 도구(batch·레시피·기억한 페이지)가 끝났을 때: 안쪽에서 관찰했으면 최종 응답에 실린 관찰의 표시 id 로 교체
@@ -508,7 +527,7 @@ class ToolsMixin:
         if seq is None or engine is None or seq != table.seq:
             return
         data = payload.get("data") if isinstance(payload, dict) else None
-        self._publish_view(table, engine, visible_ids(data) or frozenset())
+        self._publish_view(table, engine, visible_ids(data) or frozenset(), seq)
 
     def _extract_layers_of(self, action: Any, result: ActionResult) -> Optional[List[bool]]:
         """WS-94(B3): 이 extract 결과 항목의 열린 레이어 소속(디스패처가 1회 넘김, 항목 목록이 같을 때만). 그 외 None."""

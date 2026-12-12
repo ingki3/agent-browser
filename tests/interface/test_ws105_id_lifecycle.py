@@ -389,6 +389,8 @@ async def test_hidden_label_checkbox_after_loser_scan(site):
         pending = asyncio.create_task(obs_raw(b))
         await asyncio.wait_for(entered.wait(), 10)
         try:
+            # 패자가 본 대상 하나를 없앤다 — 패자 표시 id 가 모두 승자 표에 있으면(같은 화면) 역전이어도 패자가 아니다
+            await p.evaluate("b5.remove()")
             q = await asyncio.wait_for(obs(b), 10)
         finally:
             release.set()
@@ -591,3 +593,11 @@ async def test_concurrent_same_and_other_workspace(site):
         assert not (set(ids(o1).values()) & set(ids(o2).values()))
         z = await call(b, "click", **arg(o1, "Day08"))
         assert z.success and await hits(p) == ["b2", "b4", "b8"]
+        # 같은 작업 공간 같은 화면 관찰 둘(늦게 끝난 쪽이 역전이어도 같은 대상·같은 번호) — 둘 다 성공, 둘의 id 모두 동작
+        s1, s2 = await asyncio.gather(obs_raw(b), obs_raw(b))
+        assert s1.success and s2.success, (s1.error_message, s2.error_message)
+        assert ids(s1) == ids(s2)
+        for q, name, hit in ((s1, "Day09", "b9"), (s2, "Day10", "b10")):
+            r = await call(b, "click", **arg(q, name))
+            assert r.success, (r.error_code, r.error_message)
+        assert await hits(p) == ["b2", "b4", "b8", "b9", "b10"]

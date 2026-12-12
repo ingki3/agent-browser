@@ -13,7 +13,7 @@ from typing import Any
 
 def pin_allocator(monkeypatch: Any) -> None:
     """IdSource.reuse_map(관찰마다 _build_result 가 한 번 부름)에서 할당원 카운터를 1 로 되돌리고 번호 유지를 끈다 — 관찰마다
-    기준과 같은 @e1..@eN(번호 유지를 켜 두면 되돌린 카운터와 유지 번호가 겹칠 수 있다)."""
+    기준과 같은 @e1..@eN(번호 유지·미공개 번호 재사용을 켜 두면 되돌린 카운터와 유지 번호가 겹칠 수 있다)."""
     from perception import public_ids
 
     def reuse_map(self: Any, engine: Any) -> Any:
@@ -22,3 +22,4 @@ def pin_allocator(monkeypatch: Any) -> None:
         return {}
 
     monkeypatch.setattr(public_ids.IdSource, "reuse_map", reuse_map)
+    monkeypatch.setattr(public_ids.PublicPerceptionEngine, "_pending_reuse", lambda self, shown: {})

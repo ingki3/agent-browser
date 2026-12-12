@@ -280,6 +280,9 @@ ID_PRODUCERS = {
     # WS-81 숨긴 control 짝 라벨 추가 요소 — 엔진과 같은 @eN 이어 붙이기
     ("perception/hidden_controls.py", "f'@e{next_n + len(added)}'"): (EXEMPT, "element_id",
                                                                      lambda: f"@e{secrets.randbelow(9999)}"),
+    # WS-105 공개 번호 할당원 — 상태 폴더를 못 쓸 때 프로세스 안 시작값(@eN 의 N)
+    ("perception/public_ids.py", "secrets.randbelow(80000000)"): (EXEMPT, "element_id",
+                                                                   lambda: f"@e{10_000_000 + secrets.randbelow(80_000_000)}"),
     ("recipes/service.py", "f'@r{self._seq}'"): (EXEMPT, "element_id", lambda: f"@r{secrets.randbelow(9999)}"),
     ("recipes/store.py", "_secrets.token_hex(4)"): (EXEMPT, "recipe_id", lambda: "r_" + secrets.token_hex(4)),
     ("interface/handoff.py", "secrets.token_urlsafe(9)"): (EXEMPT, "request_id",

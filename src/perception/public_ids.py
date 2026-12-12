@@ -113,8 +113,10 @@ class WorkspaceIds:
     """작업 공간 하나의 공개 id 상태."""
 
     view: PublishedView = field(default_factory=PublishedView)
-    #: 이 작업 공간의 dispatch 순번(외부·내부 모두) — 관찰 뒤 다른 dispatch 가 있었는지 판정
+    #: 이 작업 공간의 dispatch 순번(외부·내부 모두) — 관찰의 세대
     seq: int = 0
+    #: 활성 표를 마지막으로 교체한 관찰의 dispatch 순번 — 이보다 앞선 관찰이 늦게 돌아오면 역전(패자 후보)
+    published_seq: int = 0
 
     def current(self, engine: Any) -> Optional[PublishedView]:
         view = self.view
@@ -132,8 +134,10 @@ class WorkspaceIds:
             return {}
         return {key: eid for eid, key in view.keys if key is not None and eid in view.ids}
 
-    def publish(self, engine: Any, visible: Iterable[str]) -> PublishedView:
+    def publish(self, engine: Any, visible: Iterable[str], seq: Optional[int] = None) -> PublishedView:
         shown = frozenset(v for v in visible if isinstance(v, str))
+        if seq is not None:
+            self.published_seq = max(self.published_seq, int(seq))
         keys_of = getattr(engine, "id_keys", {}) or {}
         self.view = PublishedView(ids=shown, epoch=int(getattr(engine, "epoch", 0)), engine=id(engine),
                                   keys=tuple((eid, keys_of.get(eid)) for eid in sorted(shown)))
@@ -307,17 +311,41 @@ class PublicPerceptionEngine(_engine_cls()):  # type: ignore[misc]
         #: 다른 대상에 간 적이 없다). 번호 소모·예약 파일 쓰기를 줄인다. 공개된 적 있는 번호는 여기 오지 않는다.
         self._spare: Dict[Any, str] = {}
         self._ever_published: set = set()
+        #: id → 등록한 dispatch 순번(발행 때 그보다 뒤에 시작한 진행 중 후보의 핸들은 지우지 않는다)
+        self._reg_seq: Dict[str, int] = {}
+
+    def _dispatch_seq(self) -> int:
+        source = self.id_source
+        return int(getattr(getattr(source, "table", None), "seq", 0) or 0)
+
+    def _pending_reuse(self, shown: Any) -> Dict[Any, str]:
+        """아직 한 번도 공개되지 않은(진행 중·잘림·패자) 번호의 유지 키 → id. 묶음 고정이 걸린 핸들은 뺀다."""
+        out: Dict[Any, str] = {}
+        for eid, k in self.id_keys.items():
+            h = self._handles.get(eid)
+            if k is not None and h is not None and h.group_path is None \
+                    and eid not in self._ever_published and eid not in shown:
+                out.setdefault(k, eid)
+        return out
+
+    def register_external_handle(self, element_id: str, handle: Any) -> None:
+        super().register_external_handle(element_id, handle)
+        self._reg_seq[element_id] = self._dispatch_seq()
 
     def bump_epoch(self, reason: str = "navigation") -> int:
         self.id_keys.clear()
         self.node_keys.clear()
         self._spare.clear()
         self._ever_published.clear()
+        self._reg_seq.clear()
         return super().bump_epoch(reason)
 
-    def retain_only(self, ids: Any) -> None:
-        """발행 때: 공개 id 밖 핸들·키를 지운다(이전 관찰에만 있던 id·잘린 id 가 엔진에 남지 않게)."""
+    def retain_only(self, ids: Any, upto_seq: Optional[int] = None) -> None:
+        """발행 때: 공개 id 밖 핸들·키를 지운다(이전 관찰에만 있던 id·잘린 id 가 엔진에 남지 않게). upto_seq 를 주면 그보다
+        뒤 dispatch 가 등록한(진행 중 후보 — 아직 발행 전) 핸들은 남긴다(그 후보가 발행하면 자기 표로 정리된다)."""
         keep = set(ids)
+        if upto_seq is not None:
+            keep |= {eid for eid, reg in self._reg_seq.items() if reg > upto_seq and eid in self._handles}
         self._ever_published |= keep
         for eid in keep:
             key = self.id_keys.get(eid)
@@ -328,7 +356,7 @@ class PublicPerceptionEngine(_engine_cls()):  # type: ignore[misc]
             if eid not in keep and key is not None and eid not in self._ever_published \
                     and len(self._spare) < _SPARE_MAX:
                 self._spare[key] = eid
-        for store in (self._handles, self.id_keys, self.node_keys):
+        for store in (self._handles, self.id_keys, self.node_keys, self._reg_seq):
             for eid in [k for k in store if k not in keep]:
                 store.pop(eid, None)
 
@@ -394,6 +422,9 @@ class PublicPerceptionEngine(_engine_cls()):  # type: ignore[misc]
 
         node_keys = self._keys_in_flight
         reuse = source.reuse_map(self)
+        reg = self._dispatch_seq()
+        shown = source.table.view.ids if getattr(source, "table", None) is not None else frozenset()
+        pending: Optional[Dict[Any, str]] = None
         used: set = set()
         observed = []
         for idx, item in enumerate(scored):
@@ -406,12 +437,19 @@ class PublicPerceptionEngine(_engine_cls()):  # type: ignore[misc]
             if element_id is None or element_id in used or prev is None or prev.group_path is not None:
                 element_id, prev = None, None
                 spare = self._spare.pop(key, None) if key is not None else None
+                if spare is None and key is not None:
+                    # 진행 중(아직 발행 전) 다른 후보가 같은 노드·같은 의미에 준 번호 — 동시 관찰 둘이 같은 번호를 보게.
+                    # 묶음 고정이 걸린 후보 핸들은 잇지 않는다(공개 번호 유지와 같은 조건).
+                    if pending is None:
+                        pending = self._pending_reuse(shown)
+                    spare = pending.get(key)
                 if spare is not None and spare not in used and spare not in self._ever_published:
                     element_id = spare  # 새 핸들 객체(옛 후보의 묶음 고정을 잇지 않는다 — 공개된 적 없는 번호)
                 if element_id is None:
                     element_id = source.fresh()
             used.add(element_id)
             self.id_keys[element_id] = key
+            self._reg_seq[element_id] = reg
             observed.append(eng._to_observed(item, element_id))
             handle = eng.ElementHandle(element_id=element_id, epoch=self._epoch, role=el.role, name=el.name,
                                        css_path=el.css_path, is_shadow=el.is_shadow, testid=el.testid, href=el.href)
