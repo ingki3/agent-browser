@@ -249,11 +249,10 @@ class ToolsMixin:
                     return await self._route_tool_call(name, arguments)
 
     async def _route_tool_call(self, name: str, arguments: Dict[str, Any]) -> ActionResult:
-        # WS-104 v4: 입구 한 번의 분기 — 꺼짐(기본)은 증분 처리기 없이 기존 경로. 아래 본문의 증분 자리는 이 값(지역)만 본다.
-        return await self._route_body(name, arguments, self.observe_delta is True)
-
-    async def _route_body(self, name: str, arguments: Dict[str, Any], delta_on: bool) -> ActionResult:
         from interface.on_demand import SWITCH_WAIT_S
+
+        # WS-104 v4: 입구 한 번의 분기 — 꺼짐(기본)은 증분 처리기 없이 기존 경로. 아래 증분 자리는 이 지역 값만 본다.
+        delta_on = self.observe_delta is True
 
         capture: Dict[str, Any] = {}
         # WS-95b R1(검증 B1): 선언 밖 키 거부는 부작용 없는 순수 검증으로 **준비 앞**에 — 브라우저 시작·작업 공간 탭·
