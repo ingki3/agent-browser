@@ -65,6 +65,18 @@ PAGES: Dict[str, str] = {
                     "<option>01</option><option>02</option></select>"
                     "<select id=s1 aria-label=Size onchange=\"hits.push('s1')\"><option>S</option><option>M</option>"
                     "</select>" + menu(4),
+    # 열린 shadow 안 폼 — submit 이벤트는 shadow 밖으로 나오지 않는다(감시가 못 보는 제출): 실행 노드 성격(정적 판정)이 잡는다.
+    "/shadow": HEAD + "<div id=host></div><script>const r=host.attachShadow({mode:'open'});"
+                      "r.innerHTML='<form onsubmit=\"event.preventDefault();hits.push(\\'submit\\');"
+                      "this.querySelector(\\'b\\').textContent=\\'sent\\'\"><b>idle</b>"
+                      "<button id=ss type=submit>Send</button></form>"
+                      "<button id=sp type=button onclick=\"hits.push(\\'plain\\');this.setAttribute(\\'aria-pressed\\',\\'true\\')\">"
+                      "Peek</button>';</script>" + menu(4),
+    "/invalid": HEAD + "<form onsubmit=\"event.preventDefault();hits.push('submit')\">"
+                       "<input aria-label=Memo required oninvalid=\"hits.push('invalid');this.form.querySelector('button').setAttribute('aria-pressed','true')\">"
+                       "<button type=submit>Verify</button>"
+                       "<button type=button onclick=\"hits.push('note');this.setAttribute('aria-pressed','true')\">Note</button>"
+                       "</form>" + menu(4),
     # 사후조건 재시도(멱등 조작만): 첫 변경을 다음 틱에 되돌려 1회 재시도 — 앞선 제출(양성)을 뒤 시도가 지우지 않는다.
     "/retry": HEAD + "<form id=f onsubmit=\"event.preventDefault();hits.push('submit')\">"
                      "<input type=checkbox id=r1 aria-label=Notify onchange=\"hits.push('r1');"
@@ -160,6 +172,31 @@ async def test_click_submit_and_plain_pairs(site, monkeypatch, name, effect, sub
         else:
             assert len(seen) == 1 and await p.is_visible("#xp")
             assert [e["name"] for e in delta(r)["added"]] == ["Shown"], wire(r)
+
+
+@pytest.mark.parametrize("name, effect", [("Send", ["submit"]), ("Peek", ["plain"])])
+async def test_shadow_root_targets_have_no_candidate(site, monkeypatch, name, effect):
+    """열린 shadow 안 — 그 안의 submit 이벤트는 문서 감시에 닿지 않아 제출 없음을 증명할 수 없다: 실제 효과, 후보 0."""
+    async with server(site, "/shadow", recipes=False) as (b, p):
+        seen = spy_candidates(b, monkeypatch)
+        a = await obs(b)
+        r = await call(b, "click", **arg(a, name))
+        assert r.success and await hits(p) == effect, (r.error_message, await hits(p))
+        assert none(r) and seen == [], wire(r)
+
+
+@pytest.mark.parametrize("name, effect, submits", [("Verify", ["invalid"], True), ("Note", ["note"], False)])
+async def test_blocked_submit_caught_by_node_nature(site, monkeypatch, name, effect, submits):
+    """필수 칸이 비어 제출이 막힌 submit 버튼(submit 이벤트 없음 — invalid 만) — 실행 노드 성격(폼 소유 submit)으로 후보 0."""
+    async with server(site, "/invalid", recipes=False) as (b, p):
+        seen = spy_candidates(b, monkeypatch)
+        a = await obs(b)
+        r = await call(b, "click", **arg(a, name))
+        assert r.success and await hits(p) == effect, (r.error_message, await hits(p))
+        if submits:
+            assert none(r) and seen == [], wire(r)
+        else:
+            assert len(seen) == 1, wire(r)
 
 
 async def test_click_direct_form_submit_navigation_has_no_candidate(site, monkeypatch):

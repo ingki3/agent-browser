@@ -738,8 +738,8 @@ class ToolsMixin:
         return verdict
 
     async def _delta_nature(self, handle: Any) -> tuple:
-        """실행 노드·연결 control 의 성격((submit, 민감), (frameId, backendNodeId)) — 게이트 격리 판독과 같은 결속(css + 상자).
-        못 읽으면 (None, None)."""
+        """실행 노드·연결 control 의 성격((submit, 민감, shadow 안), (frameId, backendNodeId)) — 게이트 격리 판독과 같은 결속(css +
+        상자). 못 읽으면 (None, None)."""
         from perception.observation_delta import NATURE_FN
 
         disp = self._dispatcher
@@ -753,20 +753,19 @@ class ToolsMixin:
             info, ident = await disp._iso_on_target(css, locator, need_box, NATURE_FN, want_backend=True)
         except Exception:  # noqa: BLE001 - 판정 불명
             return None, None
-        if not isinstance(info, dict) or ident[3] or not isinstance(info.get("s"), bool) \
-                or not isinstance(info.get("p"), bool):
+        if not isinstance(info, dict) or ident[3] or not all(isinstance(info.get(k), bool) for k in ("s", "p", "h")):
             return None, None
-        return (info["s"], info["p"]), (str(ident[1]), int(ident[2]))
+        return (info["s"], info["p"], info["h"]), (str(ident[1]), int(ident[2]))
 
     async def _delta_qualified(self, verdict: Any, action: Any, params: Dict[str, Any], result: ActionResult) -> bool:
-        """실행 뒤 자격: 성공·치유 아님·팝업 아님, 승인 경로 확정 음성, 실행 노드 성격(제출·민감) 확정 음성이고 실제 실행 노드와
+        """실행 뒤 자격: 성공·치유 아님·팝업 아님, 승인 경로 확정 음성, 실행 노드 성격(제출·민감·shadow 안) 확정 음성이고 실제 실행 노드와
         같은 노드, 입력 전부터 지금까지 submit 이벤트·문서 이동 요청 0, 조작 뒤 포커스가 가림 대상 아님. 하나라도 불명이면 False."""
         if not result.success or result.healed or result.popup_tab_id:
             return False
         signals = result.data.get("signals") if isinstance(result.data, dict) else None
         if isinstance(signals, list) and "navigation_started" in signals:
             return False
-        if not verdict.approvals_negative() or verdict.nature != (False, False) or not verdict.clean():
+        if not verdict.approvals_negative() or verdict.nature != (False, False, False) or not verdict.clean():
             return False
         if action is ActionType.CLICK:
             if verdict.executed is None or verdict.executed != verdict.node:
@@ -774,7 +773,7 @@ class ToolsMixin:
         else:
             handle = self._delta_target(action, params)
             nature, node = await self._delta_nature(handle) if handle is not None else (None, None)
-            if nature != (False, False) or node != verdict.node:
+            if nature != (False, False, False) or node != verdict.node:
                 return False
         if await verdict.submit.focus_sensitive() is not False:
             return False

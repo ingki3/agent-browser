@@ -291,8 +291,9 @@ _SENSITIVE_JS = """const SENS = (x) => {
 };"""
 
 #: 실행 노드(this — 격리 world 에서 Playwright 대상과 결속한 노드)와 연결 control 의 성격. s: 폼 소유자가 있는 submit/default
-#: (type 생략 button)/image control 이 하나라도 있음, p: 가림 대상이 하나라도 있음. 연결: 라벨이면 그 control, 라벨 안이면 그
-#: 라벨과 control, button·input 안이면 그 control(눌림이 그리로 간다).
+#: (type 생략 button)/image control 이 하나라도 있음, p: 가림 대상이 하나라도 있음, h: shadow root 안(그 안의 submit 이벤트는
+#: 문서 감시에 닿지 않아 제출 없음을 증명할 수 없다). 연결: 라벨이면 그 control, 라벨 안이면 그 라벨과 control, button·input
+#: 안이면 그 control(눌림이 그리로 간다).
 NATURE_FN = "function () {\n" + _SENSITIVE_JS + """
   const SUB = (x) => {
     if (!x || x.nodeType !== 1 || !x.form) return false;
@@ -305,7 +306,8 @@ NATURE_FN = "function () {\n" + _SENSITIVE_JS + """
   const lab = this.closest ? this.closest('label') : null;
   if (lab) { add(lab); add(lab.control); }
   add(this.closest ? this.closest('button, input') : null);
-  return {s: nodes.some(SUB), p: nodes.some(SENS)};
+  const h = nodes.some((x) => x.getRootNode && x.getRootNode() !== document);
+  return {s: nodes.some(SUB), p: nodes.some(SENS), h: h};
 }"""
 
 #: 조작 뒤 포커스(열린 shadow 안까지): 1 = 가림 대상 아님, 2 = 가림 대상, 0 = 판단 불가(프레임 안 포커스).
@@ -433,8 +435,8 @@ class Verdict:
     decisions: List[Tuple[bool, bool]] = field(default_factory=list)
     #: 실제 승인 증표·저장 정책·elicitation 사용(실행 직전 서버 값). None = 확인 전
     approved: Optional[bool] = None
-    #: (submit/default/image, 가림 대상) — 입력 전 실행 노드 판독. None = 불명
-    nature: Optional[Tuple[bool, bool]] = None
+    #: (submit/default/image, 가림 대상, shadow 안) — 입력 전 실행 노드 판독. None = 불명
+    nature: Optional[Tuple[bool, bool, bool]] = None
     #: 입력 전 판독한 노드 (frameId, backendNodeId)
     node: Optional[Tuple[str, int]] = None
     #: 실제 입력한 노드(click — 게이트 묶음이 대조한 노드). None = 불명
