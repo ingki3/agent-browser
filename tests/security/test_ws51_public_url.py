@@ -160,8 +160,9 @@ def test_public_payload_skips_content_keys_and_does_not_mutate():
     assert out["data"]["items"] == [{"href": "http://h.test/next?gateToken=[REDACTED]"}]
     assert out["data"]["n"] == 3 and out["data"]["ok"] is True and out["data"]["none"] is None
     # WS-62: 관찰 data.repeated(반복 묶음 대상 이름·표제)도 페이지 내용 경로 — elements[].name 과 같은 원문.
+    # WS-104: 조작 응답 증분 관찰 data.observation_delta(added·changed 요소)도 관찰 요소와 같은 내용 경로.
     assert CONTENT_KEYS == frozenset({"elements", "axtree_summary", "items", "repeated", "select_options",
-                                      "hidden_controls"})
+                                      "hidden_controls", "observation_delta"})
 
 
 @pytest.mark.parametrize("url,marked", [
