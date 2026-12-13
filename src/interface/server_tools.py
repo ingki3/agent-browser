@@ -90,13 +90,25 @@ class ToolsMixin:
             async with self._dispatch_serial():
                 if self._started:
                     await self._ensure_workspace()
-                return await self._recipe_tool(args)
+                from perception.public_ids import internal_scope
+
+                # WS-105: 재생 단계·중단 관찰은 내부 문맥 — 끝난 뒤 응답에 실린 관찰만 공개한다.
+                with internal_scope() as scope:
+                    payload = await self._recipe_tool(args)
+                self._publish_internal(scope, payload)
+                return payload
         if name == f"{TOOL_PREFIX}batch":
             # WS-73: 묶음 실행은 이 작업 공간의 액션 여러 개 — 레시피 재생과 같은 모양으로 묶음 전체를 직렬화 구간 안에서
             # (단계 사이에 같은 작업 공간의 다른 호출이 끼지 않음; 안쪽 call_tool 은 같은 흐름이라 다시 잡지 않는다).
             # approval_wait 폴백보다 앞(NB1), --no-recipes 와 무관.
             async with self._dispatch_serial():
-                return await self._batch_tool(args)
+                from perception.public_ids import internal_scope
+
+                # WS-105: full 해석 관찰·단계는 내부 문맥 — refit·통째 생략까지 끝난 최종 응답의 관찰만 공개한다.
+                with internal_scope() as scope:
+                    payload = await self._batch_tool(args)
+                self._publish_internal(scope, payload)
+                return payload
         if name == YOUTUBE_TOOL:
             return await self._youtube_tool(args)
         if not self.hub.opened:
@@ -225,7 +237,11 @@ class ToolsMixin:
                 return self._workspace_error(action_from_tool(name) or ActionType.OBSERVE_PAGE, exc)
             with self._call_scope(workspace):
                 await self._retry_settled()
-                return await self._route_tool_call(name, arguments)
+                from perception.public_ids import call_depth
+
+                # WS-105: 최외곽 외부 호출이면 공개 id 발행 자리를 연다(중첩·서버 도구 안쪽 호출은 열지 않는다).
+                with call_depth():
+                    return await self._route_tool_call(name, arguments)
 
     async def _route_tool_call(self, name: str, arguments: Dict[str, Any]) -> ActionResult:
         from interface.on_demand import SWITCH_WAIT_S
@@ -357,7 +373,9 @@ class ToolsMixin:
                 # 예산으로 다시 맞춘다(가림 → 크기 맞춤 순서·WS-74 요약 재구성·WS-68 max_chars/limit 경로 그대로).
                 sink["refit"] = self._batch_refitter(result, original, action, max_chars + int(sink.get("reserve") or 0),
                                                      scan_chars, layers=layers)
-            return result
+            # WS-105: 실패할 수 있는 정리(이동 범위 닫기)를 마친 **뒤** 동기 구간에서 발행 — 이 뒤로 await 가 없다.
+            await navigation_scope.aclose()
+            return self._publish_observation(action, result)
         finally:
             try:
                 # Same lifetime as the recursive first retry, including MCP postprocessing.
@@ -377,6 +395,143 @@ class ToolsMixin:
                 self._inflight -= 1
                 if capture:
                     self._captures_inflight -= 1
+
+    # -- WS-105: 공개 관찰 id 수명 ------------------------------------------------------------------
+
+    def _public_table(self) -> Any:
+        """현재 작업 공간의 공개 id 상태(활성 표·dispatch 순번)."""
+        from interface.server_workspace import current_workspace
+        from perception.public_ids import WorkspaceIds
+
+        tables = self.__dict__.setdefault("_public_tables", {})
+        name = current_workspace()
+        table = tables.get(name)
+        if table is None:
+            table = tables[name] = WorkspaceIds()
+        return table
+
+    def _bind_public_ids(self) -> None:
+        """현재 작업 공간 엔진에 서버 전체 공개 번호 공급원을 붙인다(한 번). 예약 파일은 서버 상태 폴더(사람 인계와 같은 곳)."""
+        engine = self._engine
+        if engine is None or getattr(engine, "id_source", None) is not None or not hasattr(engine, "id_source"):
+            return
+        from pathlib import Path
+
+        from perception.public_ids import IdAllocator, IdSource
+
+        allocator = self.__dict__.get("_id_allocator")
+        if allocator is None:
+            root = getattr(getattr(self, "hub", None), "root", None)
+            allocator = self.__dict__["_id_allocator"] = IdAllocator(Path(root) if root is not None else None)
+        engine.id_source = IdSource(allocator, self._public_table())
+
+    def _public_tick(self, action: Any) -> None:
+        """dispatch 순번을 올리고, 관찰이면 그 순번을 발행 자리(외부) 또는 내부 문맥에 적는다."""
+        from perception.public_ids import external_holder, internal_holder
+
+        self._bind_public_ids()
+        table = self._public_table()
+        table.seq += 1
+        if action is ActionType.OBSERVE_PAGE:
+            holder = internal_holder() or external_holder()
+            if holder is not None:
+                holder["seq"] = table.seq
+
+    def _public_id_refusal(self, action: Any, params: Dict[str, Any]) -> Optional[ActionResult]:
+        """외부 최외곽 호출의 element_id 가 이 작업 공간의 가장 최근 공개 관찰 응답에 없으면 기존 실패 모양(E_TOCTOU_MISMATCH)
+        + 재관찰. epoch 가 다르면 여기서 판정하지 않는다 — 기존 epoch 불일치 거부가 같은 모양으로 돌려준다. 문구는 고정
+        (id·페이지 글자 없음)."""
+        from perception.public_ids import NOT_CURRENT_MESSAGE, PUBLIC_PREFIX, external_holder, outermost
+
+        if external_holder() is None or not outermost():
+            return None
+        eid = params.get("element_id") or params.get("trigger_element_id")
+        engine = self._engine
+        # 공개 번호를 쓰는 서버 엔진만(테스트 가짜 엔진·바인딩 전은 기존 경로), 공개 접두 @e 만 — @r(레시피 내부)·@s(시각
+        # 폴백 — MCP 응답이 만들지 않는다)는 기존 경로 그대로.
+        if not isinstance(eid, str) or not eid.startswith(PUBLIC_PREFIX) or engine is None \
+                or getattr(engine, "id_source", None) is None:
+            return None
+        claimed = params.get("epoch")
+        try:
+            if claimed is not None and int(claimed) != engine.epoch:
+                return None
+        except (TypeError, ValueError):
+            return None
+        if self._public_table().allows(engine, eid) and engine.get_handle(eid) is not None:
+            return None
+        refused = self._error_result(action, ErrorCode.TOCTOU_MISMATCH, NOT_CURRENT_MESSAGE)
+        refused.reobserve_required = True
+        refused.retry_safe = True
+        if self._recipes is not None:
+            self._recipes.reset("failed")  # 기준에서 같은 id 가 실행 실패로 궤적을 끊던 것과 같게(실패에서 끊김)
+        return refused
+
+    def _publish_observation(self, action: Any, result: ActionResult) -> ActionResult:
+        """최외곽 외부 관찰의 발행(동기 — 이 함수 안에 await 없음, 같은 이벤트 루프의 다른 발행과 겹치지 않는다).
+
+        세대 = 관찰 dispatch 순번. 이 관찰보다 **뒤에 dispatch 한 관찰이 이미 활성 표를 바꿨으면**(역전) 이 관찰의 표시 id 가
+        모두 그 활성 표에 같은 번호로 있을 때만(같은 대상 — 번호는 대상에만 묶이고 재사용하지 않는다) 이 응답의 표시 id 로
+        교체하고, 아니면 패자 — 사용 가능한 id 없이 기존 오류 + 재관찰. 사이에 관찰 아닌 호출만 있었으면 그대로 교체한다
+        (그 호출은 활성 표를 바꾸지 않는다; 이동으로 epoch 가 바뀌었으면 교체하지 않고 기존 epoch 거부가 맡는다)."""
+        from perception.public_ids import LOST_RACE_MESSAGE, external_holder, outermost, visible_ids
+
+        holder = external_holder()
+        if holder is None or not outermost() or action is not ActionType.OBSERVE_PAGE or holder.get("seq") is None:
+            return result
+        if not result.success:
+            return result  # 실패 관찰: 후보만 버린다(활성 표·핀 그대로)
+        table = self._public_table()
+        engine = self._engine
+        owner = holder.get("pins_owner")
+        seq = int(holder["seq"])
+        visible = visible_ids(result.data) or frozenset()
+        obs = result.data.get("observation") if isinstance(result.data, dict) else None
+        observed_epoch = obs.get("snapshot_epoch") if isinstance(obs, dict) else None
+        if engine is not None and observed_epoch is not None and observed_epoch != getattr(engine, "epoch", None):
+            return result  # 그 뒤 이동(epoch 증가) — 이 응답 id 는 기존 epoch 불일치 거부로 막힌다(표 교체 없음)
+        reversed_ = seq < table.published_seq
+        if engine is None or (owner is not None and owner is not self._dispatcher) or (
+                reversed_ and not self._same_as_active(table, engine, visible)):
+            lost = self._error_result(ActionType.OBSERVE_PAGE, ErrorCode.TOCTOU_MISMATCH, LOST_RACE_MESSAGE)
+            lost.reobserve_required = True
+            lost.retry_safe = True
+            return lost
+        self._publish_view(table, engine, visible, seq)
+        if owner is not None and not reversed_:
+            owner.commit_observe_pins(holder.get("pins"))  # 역전(같은 대상)이면 승자가 확정한 핀을 그대로 둔다
+        return result
+
+    @staticmethod
+    def _same_as_active(table: Any, engine: Any, visible: Any) -> bool:
+        """역전 관찰이 지금 활성 표와 같은 화면인가 — 표시 id 집합이 **양방향으로 일치**하고(같은 번호 = 같은 대상, 번호는 대상·
+        묶음 신원에만 묶이고 재사용하지 않는다) 엔진 핸들도 있다. 한쪽에만 있는 id 가 있으면(추가·제거된 구성) 다른 화면 — 패자.
+        R1: 부분집합만 보면 항목이 추가되기만 한 화면에서 늦은 쪽이 승자 표를 작은 표로 밀어냈다."""
+        view = table.current(engine)
+        return view is not None and frozenset(visible) == view.ids and \
+            all(engine.get_handle(eid) is not None for eid in visible)
+
+    @staticmethod
+    def _publish_view(table: Any, engine: Any, visible: Any, seq: Optional[int] = None) -> None:
+        """활성 표 교체 + 엔진 핸들을 공개 id 로만 남긴다(보이지 않는 살아 있는 id 0). 이 관찰보다 뒤에 dispatch 한 진행 중
+        후보의 핸들은 남긴다 — 그 후보가 발행하면 자기 표로 정리되고, 패자가 되면 다음 발행이 지운다."""
+        view = table.publish(engine, visible, seq)
+        retain = getattr(engine, "retain_only", None)
+        if callable(retain):
+            retain(view.ids, upto_seq=max(int(seq or 0), table.published_seq) if seq is not None else None)
+
+    def _publish_internal(self, scope: Dict[str, Any], payload: Any) -> None:
+        """서버 도구(batch·레시피·기억한 페이지)가 끝났을 때: 안쪽에서 관찰했으면 최종 응답에 실린 관찰의 표시 id 로 교체
+        (실리지 않았으면 빈 표 — 보여 주지 않은 id 는 누를 수 없다). 관찰하지 않았으면 교체하지 않는다."""
+        from perception.public_ids import visible_ids
+
+        seq = scope.get("seq")
+        table = self._public_table()
+        engine = self._engine
+        if seq is None or engine is None or seq != table.seq:
+            return
+        data = payload.get("data") if isinstance(payload, dict) else None
+        self._publish_view(table, engine, visible_ids(data) or frozenset(), seq)
 
     def _extract_layers_of(self, action: Any, result: ActionResult) -> Optional[List[bool]]:
         """WS-94(B3): 이 extract 결과 항목의 열린 레이어 소속(디스패처가 1회 넘김, 항목 목록이 같을 때만). 그 외 None."""
@@ -609,6 +764,12 @@ class ToolsMixin:
                 if refused is not None:
                     return refused
             self._observation_state()
+            # WS-105: 이 작업 공간의 dispatch 순번(관찰 뒤 다른 호출이 있었는지)과 공개 id 검사 — 검증·별칭 정규화 뒤, manual·
+            # HITL 앞(같은 해석 뷰). 최외곽 외부 호출만 검사한다(batch·재생·치유는 내부 문맥).
+            self._public_tick(action)
+            refused = self._public_id_refusal(action, params)
+            if refused is not None:
+                return refused
             # WS-64: 직접 조작할 사이트 — 사람 조작 거부·입력 검증 뒤, HITL 앞(승인 증표를 소비하지 않고 elicitation 을
             # 띄우지 않는다). 레시피 재생·작업 공간·attach 도 모두 이 경로를 지난다.
             manual = await self._manual_site_gate(action, params)

@@ -88,7 +88,14 @@ _DETECT_JS = r"""
     }
   }
   const opened = layers.some(function (l) { return prev.indexOf(l) < 0; });
-  win.__abOverlay = {nonce: NONCE, layers: layers};
+  // WS-105: 관찰 후보(nonce)마다 자기 슬롯 — 다른 관찰의 재감지가 이 관찰의 구성원 판독 기준을 지우지 않는다(KEEP 밖만 정리).
+  const old = win.__abOverlay && win.__abOverlay.slots && typeof win.__abOverlay.slots === 'object'
+    ? win.__abOverlay.slots : Object.create(null);
+  const slots = Object.create(null), KEEP = __KEEP__;
+  const oks = Object.keys(old), recent = oks.slice(-7);
+  for (const k of oks) if (KEEP.indexOf(k) >= 0 || recent.indexOf(k) >= 0) slots[k] = old[k];
+  slots[NONCE] = layers;
+  win.__abOverlay = {nonce: NONCE, layers: layers, slots: slots};
   return {on: layers.length > 0, kinds: Array.from(new Set(kinds)), opened: opened};
 })()
 """
@@ -96,11 +103,12 @@ _DETECT_JS = r"""
 _MEMBERS_JS = r"""
 (() => {
   const st = window.__abOverlay, NONCE = __NONCE__, PATHS = __PATHS__;
-  if (!st || st.nonce !== NONCE || !Array.isArray(st.layers) || !st.layers.length) return null;
+  const mine = st && st.slots && Object.prototype.hasOwnProperty.call(st.slots, NONCE) ? st.slots[NONCE] : null;
+  if (!Array.isArray(mine) || !mine.length) return null;
   return PATHS.map(function (p) {
     if (!p) return false;
     let e = null; try { e = document.querySelector(p); } catch (x) { e = null; }
-    return !!e && st.layers.some(function (L) { return L === e || L.contains(e); });
+    return !!e && mine.some(function (L) { return L === e || L.contains(e); });
   });
 })()
 """
@@ -149,9 +157,11 @@ def parse_outside_modal(raw: Any) -> Optional[Dict[str, List[str]]]:
     return {"kinds": kinds} if kinds else None
 
 
-def detect_expr(nonce: str) -> str:
+def detect_expr(nonce: str, keep: Sequence[str] = ()) -> str:
+    """keep(WS-105): 남겨 둘 다른 관찰의 구성원 슬롯 nonce(활성 공개 관찰)."""
     return (_DETECT_JS.replace("__NONCE__", json.dumps(nonce)).replace("__K__", str(COVER_MIN))
-            .replace("__LIMIT__", str(SCAN_LIMIT)).replace("__SEL__", json.dumps(_CANDIDATES)))
+            .replace("__LIMIT__", str(SCAN_LIMIT)).replace("__SEL__", json.dumps(_CANDIDATES))
+            .replace("__KEEP__", json.dumps([k for k in keep if isinstance(k, str)])))
 
 
 def members_expr(nonce: str, paths: Sequence[str]) -> str:

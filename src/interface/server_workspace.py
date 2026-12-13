@@ -284,7 +284,9 @@ class WorkspaceMixin:
 
         runtime = self._workspace_runtime(name)
         if runtime.engine is None:
-            runtime.engine = PerceptionEngine()
+            from perception.public_ids import PublicPerceptionEngine
+
+            runtime.engine = PublicPerceptionEngine()  # WS-105: 서버 경로 공개 번호(엔진 모듈은 동결)
         tab = core.get_tab(core.active_tab_id)
         page_alive = tab is not None
         if tab is not None:
