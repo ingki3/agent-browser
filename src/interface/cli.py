@@ -167,6 +167,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="헤드리스 이름으로 인한 짧은 403의 출처당 1회 재시도 끄기(기본 켬).",
     )
     serve.add_argument(
+        "--observe-delta", dest="observe_delta", action="store_true",
+        help=("조작 응답에 증분 관찰(data.observation_delta)을 싣기(WS-104, 기본 꺼짐). click·check_box·select_option·"
+              "비민감 type_text·비제출 press_key 뒤 직전 관찰과 비교한 추가·변경·삭제·유지 id — 새 id 는 바로 누를 수 있다. "
+              "주소·문서가 바뀌었거나 변화가 크면 싣지 않고 reobserve_required=true."),
+    )
+    serve.add_argument(
         "--no-recipes",
         dest="recipes",
         action="store_false",
@@ -437,6 +443,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
                 **({"workspace": args.workspace} if getattr(args, "workspace", None) else {}),
                 manual_sites=_manual_store(args),
                 **({} if getattr(args, "locale", "ko-KR") == "ko-KR" else {"locale": args.locale}),
+                **({"observe_delta": True} if getattr(args, "observe_delta", False) else {}),
             )
         )
     except KeyboardInterrupt:

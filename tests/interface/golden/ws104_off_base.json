@@ -1,0 +1,1301 @@
+[
+ {
+  "step": "navigate",
+  "observes": 0,
+  "wire": {
+   "success": true,
+   "action": "navigate",
+   "current_url": "http://127.0.0.1:PORT/book",
+   "snapshot_epoch": 1,
+   "tab_id": "tab-1",
+   "reobserve_required": false,
+   "retry_safe": true,
+   "data": {
+    "url": "http://127.0.0.1:PORT/book",
+    "latency_ms": 0,
+    "challenge": null,
+    "last_http_status": 200
+   }
+  }
+ },
+ {
+  "step": "observe",
+  "observes": 1,
+  "wire": {
+   "success": true,
+   "action": "observe_page",
+   "current_url": "http://127.0.0.1:PORT/book",
+   "snapshot_epoch": 1,
+   "tab_id": "tab-1",
+   "reobserve_required": false,
+   "retry_safe": true,
+   "data": {
+    "observation": {
+     "title": "start",
+     "url": "http://127.0.0.1:PORT/book",
+     "snapshot_epoch": 1,
+     "elements": [
+      {
+       "element_id": "@e1",
+       "role": "button",
+       "name": "Day00",
+       "value": "",
+       "bbox": {
+        "x": 59,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.6691
+      },
+      {
+       "element_id": "@e2",
+       "role": "button",
+       "name": "Day01",
+       "value": "",
+       "bbox": {
+        "x": 113,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.6691
+      },
+      {
+       "element_id": "@e3",
+       "role": "button",
+       "name": "Dates",
+       "value": "",
+       "bbox": {
+        "x": 8,
+        "y": 8,
+        "width": 51,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.6631
+      },
+      {
+       "element_id": "@e4",
+       "role": "textbox",
+       "name": "Query",
+       "value": "",
+       "bbox": {
+        "x": 386,
+        "y": 8,
+        "width": 153,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.41
+      },
+      {
+       "element_id": "@e5",
+       "role": "combobox",
+       "name": "Size",
+       "value": "S",
+       "bbox": {
+        "x": 539,
+        "y": 9,
+        "width": 34,
+        "height": 19
+       },
+       "interactable": true,
+       "score": 8.1981
+      },
+      {
+       "element_id": "@e6",
+       "role": "button",
+       "name": "Day02",
+       "value": "",
+       "bbox": {
+        "x": 168,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.1358
+      },
+      {
+       "element_id": "@e7",
+       "role": "button",
+       "name": "Day03",
+       "value": "",
+       "bbox": {
+        "x": 222,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 7.6024
+      },
+      {
+       "element_id": "@e8",
+       "role": "button",
+       "name": "Day04",
+       "value": "",
+       "bbox": {
+        "x": 277,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 7.0691
+      },
+      {
+       "element_id": "@e9",
+       "role": "button",
+       "name": "Day05",
+       "value": "",
+       "bbox": {
+        "x": 332,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 7.0691
+      },
+      {
+       "element_id": "@e10",
+       "role": "generic",
+       "name": "Notify",
+       "bbox": {
+        "x": 573,
+        "y": 9,
+        "width": 42,
+        "height": 18
+       },
+       "interactable": true,
+       "score": 6.2005
+      }
+     ],
+     "axtree_summary": "@e1 button \"Day00\"\n@e2 button \"Day01\"\n@e3 button \"Dates\"\n@e4 textbox \"Query\"\n@e5 combobox \"Size\"\n@e6 button \"Day02\"\n@e7 button \"Day03\"\n@e8 button \"Day04\"\n@e9 button \"Day05\"\n@e10 generic \"Notify\"",
+     "token_count": 77
+    },
+    "select_options": [
+     {
+      "element_id": "@e5",
+      "total": 2,
+      "options": [
+       {
+        "index": 0,
+        "label": "S",
+        "selected": true
+       },
+       {
+        "index": 1,
+        "label": "M"
+       }
+      ],
+      "more": 0
+     }
+    ],
+    "hidden_controls": [
+     {
+      "element_id": "@e10",
+      "kind": "checkbox",
+      "checked": false,
+      "operable": true
+     }
+    ],
+    "latency_ms": 0,
+    "challenge": null,
+    "last_http_status": 200
+   }
+  }
+ },
+ {
+  "step": "click_dates",
+  "observes": 0,
+  "wire": {
+   "success": true,
+   "action": "click",
+   "current_url": "http://127.0.0.1:PORT/book",
+   "snapshot_epoch": 1,
+   "tab_id": "tab-1",
+   "reobserve_required": false,
+   "retry_safe": false,
+   "data": {
+    "signals": [
+     "text_changed",
+     "element_attr_changed",
+     "focus_moved: BODY# -> BUTTON#open"
+    ],
+    "element_id": "@e3",
+    "latency_ms": 0,
+    "challenge": null,
+    "last_http_status": 200,
+    "recipe_saved": {
+     "id": "r_ID",
+     "steps": 2,
+     "params": []
+    }
+   }
+  }
+ },
+ {
+  "step": "observe_after",
+  "observes": 1,
+  "wire": {
+   "success": true,
+   "action": "observe_page",
+   "current_url": "http://127.0.0.1:PORT/book",
+   "snapshot_epoch": 1,
+   "tab_id": "tab-1",
+   "reobserve_required": false,
+   "retry_safe": true,
+   "data": {
+    "observation": {
+     "title": "start",
+     "url": "http://127.0.0.1:PORT/book",
+     "snapshot_epoch": 1,
+     "elements": [
+      {
+       "element_id": "@e1",
+       "role": "button",
+       "name": "Day00",
+       "value": "",
+       "bbox": {
+        "x": 112,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.6691
+      },
+      {
+       "element_id": "@e2",
+       "role": "button",
+       "name": "Day01",
+       "value": "",
+       "bbox": {
+        "x": 166,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.6691
+      },
+      {
+       "element_id": "@e3",
+       "role": "button",
+       "name": "Dates",
+       "value": "",
+       "bbox": {
+        "x": 61,
+        "y": 8,
+        "width": 51,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.6631
+      },
+      {
+       "element_id": "@e4",
+       "role": "button",
+       "name": "Slot11",
+       "value": "",
+       "bbox": {
+        "x": 8,
+        "y": 8,
+        "width": 53,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.6361
+      },
+      {
+       "element_id": "@e5",
+       "role": "textbox",
+       "name": "Query",
+       "value": "",
+       "bbox": {
+        "x": 439,
+        "y": 8,
+        "width": 153,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.41
+      },
+      {
+       "element_id": "@e6",
+       "role": "combobox",
+       "name": "Size",
+       "value": "S",
+       "bbox": {
+        "x": 592,
+        "y": 9,
+        "width": 34,
+        "height": 19
+       },
+       "interactable": true,
+       "score": 8.1981
+      },
+      {
+       "element_id": "@e7",
+       "role": "button",
+       "name": "Day02",
+       "value": "",
+       "bbox": {
+        "x": 221,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.1358
+      },
+      {
+       "element_id": "@e8",
+       "role": "button",
+       "name": "Day03",
+       "value": "",
+       "bbox": {
+        "x": 275,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 7.6024
+      },
+      {
+       "element_id": "@e9",
+       "role": "button",
+       "name": "Day04",
+       "value": "",
+       "bbox": {
+        "x": 330,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 7.0691
+      },
+      {
+       "element_id": "@e10",
+       "role": "button",
+       "name": "Day05",
+       "value": "",
+       "bbox": {
+        "x": 384,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 7.0691
+      },
+      {
+       "element_id": "@e11",
+       "role": "generic",
+       "name": "Notify",
+       "bbox": {
+        "x": 626,
+        "y": 9,
+        "width": 42,
+        "height": 18
+       },
+       "interactable": true,
+       "score": 6.2005
+      }
+     ],
+     "axtree_summary": "@e1 button \"Day00\"\n@e2 button \"Day01\"\n@e3 button \"Dates\"\n@e4 button \"Slot11\"\n@e5 textbox \"Query\"\n@e6 combobox \"Size\"\n@e7 button \"Day02\"\n@e8 button \"Day03\"\n@e9 button \"Day04\"\n@e10 button \"Day05\"\n@e11 generic \"Notify\"",
+     "token_count": 85
+    },
+    "select_options": [
+     {
+      "element_id": "@e6",
+      "total": 2,
+      "options": [
+       {
+        "index": 0,
+        "label": "S",
+        "selected": true
+       },
+       {
+        "index": 1,
+        "label": "M"
+       }
+      ],
+      "more": 0
+     }
+    ],
+    "hidden_controls": [
+     {
+      "element_id": "@e11",
+      "kind": "checkbox",
+      "checked": false,
+      "operable": true
+     }
+    ],
+    "latency_ms": 0,
+    "challenge": null,
+    "last_http_status": 200,
+    "recipes": {
+     "how": "단계별로 하기 전에 browser_recipe run 먼저(통과한 흐름은 자동 저장됨) — 멈추면 그 지점부터 직접 진행",
+     "candidates": [
+      {
+       "id": "r_ID",
+       "name": "자동: /book 클릭",
+       "steps": 2,
+       "params": [],
+       "auto": true,
+       "ok": 0
+      }
+     ]
+    }
+   }
+  }
+ },
+ {
+  "step": "click_slot",
+  "observes": 0,
+  "wire": {
+   "success": true,
+   "action": "click",
+   "current_url": "http://127.0.0.1:PORT/book",
+   "snapshot_epoch": 1,
+   "tab_id": "tab-1",
+   "reobserve_required": false,
+   "retry_safe": false,
+   "data": {
+    "signals": [
+     "element_attr_changed",
+     "focus_moved: BUTTON#open -> BUTTON#pick"
+    ],
+    "element_id": "@e4",
+    "latency_ms": 0,
+    "challenge": null,
+    "last_http_status": 200
+   }
+  }
+ },
+ {
+  "step": "observe2",
+  "observes": 1,
+  "wire": {
+   "success": true,
+   "action": "observe_page",
+   "current_url": "http://127.0.0.1:PORT/book",
+   "snapshot_epoch": 1,
+   "tab_id": "tab-1",
+   "reobserve_required": false,
+   "retry_safe": true,
+   "data": {
+    "observation": {
+     "title": "picked",
+     "url": "http://127.0.0.1:PORT/book",
+     "snapshot_epoch": 1,
+     "elements": [
+      {
+       "element_id": "@e1",
+       "role": "button",
+       "name": "Day00",
+       "value": "",
+       "bbox": {
+        "x": 112,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.6691
+      },
+      {
+       "element_id": "@e2",
+       "role": "button",
+       "name": "Day01",
+       "value": "",
+       "bbox": {
+        "x": 166,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.6691
+      },
+      {
+       "element_id": "@e3",
+       "role": "button",
+       "name": "Dates",
+       "value": "",
+       "bbox": {
+        "x": 61,
+        "y": 8,
+        "width": 51,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.6631
+      },
+      {
+       "element_id": "@e4",
+       "role": "button",
+       "name": "Slot11",
+       "value": "",
+       "bbox": {
+        "x": 8,
+        "y": 8,
+        "width": 53,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.6361
+      },
+      {
+       "element_id": "@e5",
+       "role": "textbox",
+       "name": "Query",
+       "value": "",
+       "bbox": {
+        "x": 439,
+        "y": 8,
+        "width": 153,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.41
+      },
+      {
+       "element_id": "@e6",
+       "role": "combobox",
+       "name": "Size",
+       "value": "S",
+       "bbox": {
+        "x": 592,
+        "y": 9,
+        "width": 34,
+        "height": 19
+       },
+       "interactable": true,
+       "score": 8.1981
+      },
+      {
+       "element_id": "@e7",
+       "role": "button",
+       "name": "Day02",
+       "value": "",
+       "bbox": {
+        "x": 221,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.1358
+      },
+      {
+       "element_id": "@e8",
+       "role": "button",
+       "name": "Day03",
+       "value": "",
+       "bbox": {
+        "x": 275,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 7.6024
+      },
+      {
+       "element_id": "@e9",
+       "role": "button",
+       "name": "Day04",
+       "value": "",
+       "bbox": {
+        "x": 330,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 7.0691
+      },
+      {
+       "element_id": "@e10",
+       "role": "button",
+       "name": "Day05",
+       "value": "",
+       "bbox": {
+        "x": 384,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 7.0691
+      },
+      {
+       "element_id": "@e11",
+       "role": "generic",
+       "name": "Notify",
+       "bbox": {
+        "x": 626,
+        "y": 9,
+        "width": 42,
+        "height": 18
+       },
+       "interactable": true,
+       "score": 6.2005
+      }
+     ],
+     "axtree_summary": "@e1 button \"Day00\"\n@e2 button \"Day01\"\n@e3 button \"Dates\"\n@e4 button \"Slot11\"\n@e5 textbox \"Query\"\n@e6 combobox \"Size\"\n@e7 button \"Day02\"\n@e8 button \"Day03\"\n@e9 button \"Day04\"\n@e10 button \"Day05\"\n@e11 generic \"Notify\"",
+     "token_count": 85
+    },
+    "select_options": [
+     {
+      "element_id": "@e6",
+      "total": 2,
+      "options": [
+       {
+        "index": 0,
+        "label": "S",
+        "selected": true
+       },
+       {
+        "index": 1,
+        "label": "M"
+       }
+      ],
+      "more": 0
+     }
+    ],
+    "hidden_controls": [
+     {
+      "element_id": "@e11",
+      "kind": "checkbox",
+      "checked": false,
+      "operable": true
+     }
+    ],
+    "latency_ms": 0,
+    "challenge": null,
+    "last_http_status": 200,
+    "recipes": {
+     "how": "단계별로 하기 전에 browser_recipe run 먼저(통과한 흐름은 자동 저장됨) — 멈추면 그 지점부터 직접 진행",
+     "candidates": [
+      {
+       "id": "r_ID",
+       "name": "자동: /book 클릭×2",
+       "steps": 3,
+       "params": [],
+       "auto": true,
+       "ok": 0
+      }
+     ]
+    }
+   }
+  }
+ },
+ {
+  "step": "type",
+  "observes": 0,
+  "wire": {
+   "success": true,
+   "action": "type_text",
+   "current_url": "http://127.0.0.1:PORT/book",
+   "snapshot_epoch": 1,
+   "tab_id": "tab-1",
+   "reobserve_required": false,
+   "retry_safe": false,
+   "data": {
+    "signals": [
+     "value_applied: 'hello'"
+    ],
+    "element_id": "@e5",
+    "latency_ms": 0,
+    "challenge": null,
+    "last_http_status": 200
+   }
+  }
+ },
+ {
+  "step": "observe3",
+  "observes": 1,
+  "wire": {
+   "success": true,
+   "action": "observe_page",
+   "current_url": "http://127.0.0.1:PORT/book",
+   "snapshot_epoch": 1,
+   "tab_id": "tab-1",
+   "reobserve_required": false,
+   "retry_safe": true,
+   "data": {
+    "observation": {
+     "title": "picked",
+     "url": "http://127.0.0.1:PORT/book",
+     "snapshot_epoch": 1,
+     "elements": [
+      {
+       "element_id": "@e1",
+       "role": "button",
+       "name": "Day00",
+       "value": "",
+       "bbox": {
+        "x": 112,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.6691
+      },
+      {
+       "element_id": "@e2",
+       "role": "button",
+       "name": "Day01",
+       "value": "",
+       "bbox": {
+        "x": 166,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.6691
+      },
+      {
+       "element_id": "@e3",
+       "role": "button",
+       "name": "Dates",
+       "value": "",
+       "bbox": {
+        "x": 61,
+        "y": 8,
+        "width": 51,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.6631
+      },
+      {
+       "element_id": "@e4",
+       "role": "button",
+       "name": "Slot11",
+       "value": "",
+       "bbox": {
+        "x": 8,
+        "y": 8,
+        "width": 53,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.6361
+      },
+      {
+       "element_id": "@e5",
+       "role": "textbox",
+       "name": "Query",
+       "value": "hello",
+       "bbox": {
+        "x": 439,
+        "y": 8,
+        "width": 153,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.41
+      },
+      {
+       "element_id": "@e6",
+       "role": "combobox",
+       "name": "Size",
+       "value": "S",
+       "bbox": {
+        "x": 592,
+        "y": 9,
+        "width": 34,
+        "height": 19
+       },
+       "interactable": true,
+       "score": 8.1981
+      },
+      {
+       "element_id": "@e7",
+       "role": "button",
+       "name": "Day02",
+       "value": "",
+       "bbox": {
+        "x": 221,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.1358
+      },
+      {
+       "element_id": "@e8",
+       "role": "button",
+       "name": "Day03",
+       "value": "",
+       "bbox": {
+        "x": 275,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 7.6024
+      },
+      {
+       "element_id": "@e9",
+       "role": "button",
+       "name": "Day04",
+       "value": "",
+       "bbox": {
+        "x": 330,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 7.0691
+      },
+      {
+       "element_id": "@e10",
+       "role": "button",
+       "name": "Day05",
+       "value": "",
+       "bbox": {
+        "x": 384,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 7.0691
+      },
+      {
+       "element_id": "@e11",
+       "role": "generic",
+       "name": "Notify",
+       "bbox": {
+        "x": 626,
+        "y": 9,
+        "width": 42,
+        "height": 18
+       },
+       "interactable": true,
+       "score": 6.2005
+      }
+     ],
+     "axtree_summary": "@e1 button \"Day00\"\n@e2 button \"Day01\"\n@e3 button \"Dates\"\n@e4 button \"Slot11\"\n@e5 textbox \"Query\"\n@e6 combobox \"Size\"\n@e7 button \"Day02\"\n@e8 button \"Day03\"\n@e9 button \"Day04\"\n@e10 button \"Day05\"\n@e11 generic \"Notify\"",
+     "token_count": 85
+    },
+    "select_options": [
+     {
+      "element_id": "@e6",
+      "total": 2,
+      "options": [
+       {
+        "index": 0,
+        "label": "S",
+        "selected": true
+       },
+       {
+        "index": 1,
+        "label": "M"
+       }
+      ],
+      "more": 0
+     }
+    ],
+    "hidden_controls": [
+     {
+      "element_id": "@e11",
+      "kind": "checkbox",
+      "checked": false,
+      "operable": true
+     }
+    ],
+    "latency_ms": 0,
+    "challenge": null,
+    "last_http_status": 200,
+    "recipes": {
+     "how": "단계별로 하기 전에 browser_recipe run 먼저(통과한 흐름은 자동 저장됨) — 멈추면 그 지점부터 직접 진행",
+     "candidates": [
+      {
+       "id": "r_ID",
+       "name": "자동: /book 클릭×2→Query 입력",
+       "steps": 4,
+       "params": [
+        "Query"
+       ],
+       "auto": true,
+       "ok": 0
+      }
+     ]
+    }
+   }
+  }
+ },
+ {
+  "step": "tab",
+  "observes": 0,
+  "wire": {
+   "success": true,
+   "action": "press_key",
+   "current_url": "http://127.0.0.1:PORT/book",
+   "snapshot_epoch": 1,
+   "tab_id": "tab-1",
+   "reobserve_required": false,
+   "retry_safe": false,
+   "data": {
+    "key": "Tab",
+    "latency_ms": 0,
+    "challenge": null,
+    "last_http_status": 200
+   }
+  }
+ },
+ {
+  "step": "select",
+  "observes": 0,
+  "wire": {
+   "success": true,
+   "action": "select_option",
+   "current_url": "http://127.0.0.1:PORT/book",
+   "snapshot_epoch": 1,
+   "tab_id": "tab-1",
+   "reobserve_required": false,
+   "retry_safe": true,
+   "data": {
+    "signals": [
+     "element_value_changed: 'S' -> 'M'"
+    ],
+    "element_id": "@e6",
+    "latency_ms": 0,
+    "challenge": null,
+    "last_http_status": 200
+   }
+  }
+ },
+ {
+  "step": "observe4",
+  "observes": 1,
+  "wire": {
+   "success": true,
+   "action": "observe_page",
+   "current_url": "http://127.0.0.1:PORT/book",
+   "snapshot_epoch": 1,
+   "tab_id": "tab-1",
+   "reobserve_required": false,
+   "retry_safe": true,
+   "data": {
+    "observation": {
+     "title": "picked",
+     "url": "http://127.0.0.1:PORT/book",
+     "snapshot_epoch": 1,
+     "elements": [
+      {
+       "element_id": "@e1",
+       "role": "button",
+       "name": "Day00",
+       "value": "",
+       "bbox": {
+        "x": 112,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.6691
+      },
+      {
+       "element_id": "@e2",
+       "role": "button",
+       "name": "Day01",
+       "value": "",
+       "bbox": {
+        "x": 166,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.6691
+      },
+      {
+       "element_id": "@e3",
+       "role": "button",
+       "name": "Dates",
+       "value": "",
+       "bbox": {
+        "x": 61,
+        "y": 8,
+        "width": 51,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.6631
+      },
+      {
+       "element_id": "@e4",
+       "role": "button",
+       "name": "Slot11",
+       "value": "",
+       "bbox": {
+        "x": 8,
+        "y": 8,
+        "width": 53,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.6361
+      },
+      {
+       "element_id": "@e5",
+       "role": "textbox",
+       "name": "Query",
+       "value": "hello",
+       "bbox": {
+        "x": 439,
+        "y": 8,
+        "width": 153,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.41
+      },
+      {
+       "element_id": "@e6",
+       "role": "combobox",
+       "name": "Size",
+       "value": "M",
+       "bbox": {
+        "x": 592,
+        "y": 9,
+        "width": 34,
+        "height": 19
+       },
+       "interactable": true,
+       "score": 8.1981
+      },
+      {
+       "element_id": "@e7",
+       "role": "button",
+       "name": "Day02",
+       "value": "",
+       "bbox": {
+        "x": 221,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 8.1358
+      },
+      {
+       "element_id": "@e8",
+       "role": "button",
+       "name": "Day03",
+       "value": "",
+       "bbox": {
+        "x": 275,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 7.6024
+      },
+      {
+       "element_id": "@e9",
+       "role": "button",
+       "name": "Day04",
+       "value": "",
+       "bbox": {
+        "x": 330,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 7.0691
+      },
+      {
+       "element_id": "@e10",
+       "role": "button",
+       "name": "Day05",
+       "value": "",
+       "bbox": {
+        "x": 384,
+        "y": 8,
+        "width": 55,
+        "height": 21
+       },
+       "interactable": true,
+       "score": 7.0691
+      },
+      {
+       "element_id": "@e11",
+       "role": "generic",
+       "name": "Notify",
+       "bbox": {
+        "x": 626,
+        "y": 9,
+        "width": 42,
+        "height": 18
+       },
+       "interactable": true,
+       "score": 6.2005
+      }
+     ],
+     "axtree_summary": "@e1 button \"Day00\"\n@e2 button \"Day01\"\n@e3 button \"Dates\"\n@e4 button \"Slot11\"\n@e5 textbox \"Query\"\n@e6 combobox \"Size\"\n@e7 button \"Day02\"\n@e8 button \"Day03\"\n@e9 button \"Day04\"\n@e10 button \"Day05\"\n@e11 generic \"Notify\"",
+     "token_count": 85
+    },
+    "select_options": [
+     {
+      "element_id": "@e6",
+      "total": 2,
+      "options": [
+       {
+        "index": 0,
+        "label": "S"
+       },
+       {
+        "index": 1,
+        "label": "M",
+        "selected": true
+       }
+      ],
+      "more": 0
+     }
+    ],
+    "hidden_controls": [
+     {
+      "element_id": "@e11",
+      "kind": "checkbox",
+      "checked": false,
+      "operable": true
+     }
+    ],
+    "latency_ms": 0,
+    "challenge": null,
+    "last_http_status": 200,
+    "recipes": {
+     "how": "단계별로 하기 전에 browser_recipe run 먼저(통과한 흐름은 자동 저장됨) — 멈추면 그 지점부터 직접 진행",
+     "candidates": [
+      {
+       "id": "r_ID",
+       "name": "자동: /book 클릭×2→Query 입력→Tab 키→선택",
+       "steps": 6,
+       "params": [
+        "Query",
+        "Size"
+       ],
+       "auto": true,
+       "ok": 0
+      }
+     ]
+    }
+   }
+  }
+ },
+ {
+  "step": "check",
+  "observes": 0,
+  "wire": {
+   "success": true,
+   "action": "check_box",
+   "current_url": "http://127.0.0.1:PORT/book",
+   "snapshot_epoch": 1,
+   "tab_id": "tab-1",
+   "reobserve_required": false,
+   "retry_safe": true,
+   "data": {
+    "signals": [
+     "checked_applied: True"
+    ],
+    "element_id": "@e11",
+    "latency_ms": 0,
+    "challenge": null,
+    "last_http_status": 200
+   }
+  }
+ },
+ {
+  "step": "stale",
+  "observes": 0,
+  "wire": {
+   "success": true,
+   "action": "click",
+   "current_url": "http://127.0.0.1:PORT/book",
+   "snapshot_epoch": 1,
+   "tab_id": "tab-1",
+   "reobserve_required": false,
+   "retry_safe": false,
+   "data": {
+    "signals": [
+     "element_attr_changed",
+     "focus_moved: BODY# -> BUTTON#q2"
+    ],
+    "element_id": "@e7",
+    "latency_ms": 0,
+    "challenge": null,
+    "last_http_status": 200
+   }
+  }
+ },
+ {
+  "step": "missing",
+  "observes": 0,
+  "wire": {
+   "success": false,
+   "action": "click",
+   "current_url": "http://127.0.0.1:PORT/book",
+   "snapshot_epoch": 1,
+   "tab_id": "tab-1",
+   "reobserve_required": false,
+   "retry_safe": true,
+   "error_code": "E_HITL_UNATTENDED_BLOCKED",
+   "error_message": "무인 모드에서 사전 승인되지 않은 고위험 액션 (대상 판정 불가(selector 가 0개 요소에 맞음) — 안전하게 차단) — 이 액션을 허용하려면 서버를 `--pre-approve \"click:*\"` 으로 다시 띄우거나 `--mode interactive` 를 쓰세요. 사용자에게 이 안내를 전하고 멈추세요.",
+   "data": {
+    "requires_confirmation": false,
+    "risk": "high",
+    "dialog": null,
+    "gate_basis": {
+     "name": "",
+     "matched_keyword": null,
+     "source": "unresolved"
+    },
+    "pre_approve_hint": "click:*",
+    "login_hint": "맥에서: --profile 로 서버를 띄워야 로그인이 유지됨 (이후 agent-browser login URL --profile 이름)."
+   }
+  }
+ },
+ {
+  "step": "selector_click",
+  "observes": 0,
+  "wire": {
+   "success": false,
+   "action": "click",
+   "current_url": "http://127.0.0.1:PORT/book",
+   "snapshot_epoch": 1,
+   "tab_id": "tab-1",
+   "reobserve_required": true,
+   "retry_safe": false,
+   "error_code": "E_TIMEOUT",
+   "error_message": "사후조건 미충족(클릭 뒤 3초 동안 확인 가능한 효과(이동·새 탭)가 보이지 않음 — 화면 글자나 버튼 상태만 바뀌었을 수 있음). click 은 재시도 시 부작용이 중복될 수 있어 중단합니다 — 다시 누르기 전에 observe_page·tab_control list 로 결과를 확인하세요.",
+   "data": {
+    "latency_ms": 0,
+    "challenge": null,
+    "last_http_status": 200
+   }
+  }
+ }
+]

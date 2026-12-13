@@ -185,6 +185,8 @@ CONTENT_PATHS: FrozenSet[Tuple[str, ...]] = frozenset({
     ("data", "select_options"),
     # WS-81: 숨긴 control 블록(라벨·행 링크 element_id·도구 어휘 — 페이지 글자 없음). 같은 관찰 elements 와 한 묶음으로 다룬다.
     ("data", "hidden_controls"),
+    # WS-104(#313): 조작 응답 증분 관찰(added·changed 요소 — observation.elements 와 같은 규칙, 같은 연결).
+    ("data", "observation_delta"),
 })
 #: (호환) 위 경로의 마지막 키 이름. 판정은 CONTENT_PATHS(경로)로 한다.
 CONTENT_KEYS: FrozenSet[str] = frozenset(p[-1] for p in CONTENT_PATHS)
@@ -1074,6 +1076,10 @@ def content_view(data: Any) -> Any:
     if isinstance(hid, list):
         # WS-81: 숨긴 control 블록 — 목록만 얕게 복사(fit_hidden_controls 의 항목 빼기가 원본에 닿지 않게).
         out["hidden_controls"] = mask_content(hid) if masking else list(hid)
+    delta = out.get("observation_delta")
+    if isinstance(delta, dict) and masking:
+        # WS-104: 증분 요소 이름·값 — 관찰 요소와 같은 가림(아는 비밀만). 가릴 값이 없으면 공유(뒤 단계가 고치지 않는다).
+        out["observation_delta"] = mask_content(delta)
     return out
 
 
@@ -1113,6 +1119,8 @@ def content_withheld(data: Any) -> Any:
         out["select_options"] = _withhold(out["select_options"], False)
     if isinstance(out.get("hidden_controls"), list):
         out["hidden_controls"] = _withhold(out["hidden_controls"], False)
+    if isinstance(out.get("observation_delta"), dict):
+        out["observation_delta"] = _withhold(out["observation_delta"], False)
     return out
 
 

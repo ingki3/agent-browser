@@ -67,6 +67,47 @@ Claude Desktop 설정에서 방식을 고르려면 `args` 에 붙입니다(Claud
 `off` 는 이 대기를 끕니다. 액션을 많이 보내고 이동 여부를 스스로 판단하는 에이전트가 속도를 원할 때 씁니다(로컬 실측: 이동 없는 click p50 약 219ms → 26ms).
 `off` 면 결과가 떠나는 중인 옛 문서 기준일 수 있고 `data` 에 `nav_wait_ms` 등 대기 키가 붙지 않습니다 — 이동 뒤 `wait_for`(`selector`·`network_idle`·`spa_route`)나 `observe_page` 로 새 문서를 확인할 책임이 호출자에게 있습니다(`stabilize` 는 옛 문서에서 곧바로 만족되므로 이 용도에 맞지 않습니다). 이동이 실제로 성공해도 그 액션 결과가 `E_TIMEOUT`·`E_PAGE_CRASHED` 로 올 수 있고, 그 결과의 `data.challenge`·`last_http_status` 도 옛 문서 기준입니다 — `reobserve_required` 면 다시 관찰해 판단하십시오. `run` 명령은 항상 `on` 입니다.
 
+## 증분 관찰 (`serve --observe-delta`, WS-104 #313)
+
+기본 **꺼짐**입니다. 꺼져 있으면 응답·도구 스키마·관찰 횟수가 이전과 같습니다(최종 wire 바이트 비교 시험 `tests/interface/test_ws104_off_base.py`). 켜면 조작 응답에 직전 관찰과 비교한 **증분**을 `data.observation_delta`(계약 밖 data 키)로 싣습니다. 펼치기·체크·입력 뒤 바뀐 요소를 보려고 `observe_page` 를 다시 부르지 않아도 됩니다. 봇에서 켤지는 실제 사용을 측정한 뒤 별도로 정합니다.
+
+**대상** — 직전에 유효한 공개 관찰(외부 `observe_page` 응답 또는 앞 조작이 채택한 증분)이 있는 **최상위 문서**에서, 그 바로 다음 호출로 외부 단건 성공한 조작만입니다.
+
+- `click`(element_id·selector), `check_box`, `select_option`
+- 민감하지 않은 `type_text`(Enter·줄바꿈 없는 입력)
+- 제출이 아닌 `press_key`(정규화 뒤 Enter·NumpadEnter 가 든 키 조합은 제외)
+
+좌표 `click`·Enter 계열·민감 칸 입력·자가 치유·승인으로 연 호출·실패·거부, `browser_batch`·레시피 재생 안쪽 단계, 프레임 안(`switch_frame` 뒤)은 대상이 아닙니다. 이때 응답은 증분 없이 이전과 같습니다. 판정에는 원래 인자가 아니라 실행 중에 확정된 값(가림 여부·정규화한 키)을 씁니다. 관문(HITL)·사후조건·레시피 기록은 바뀌지 않습니다.
+
+**응답 형태**
+
+```json
+"observation_delta": {
+  "added":   [{"element_id": "@e57", "role": "button", "name": "Slot11", "bbox": {...}, "interactable": true, "score": 8.6}],
+  "changed": [{"element_id": "@e12", "role": "textbox", "name": "Query", "value": "hello", "bbox": {...}, "interactable": true, "score": 7.1}],
+  "removed": ["@e19"],
+  "retained_ids": ["@e10", "@e11", "@e12"]
+}
+```
+
+- `added`·`changed` 는 관찰 요소와 같은 모양으로 **현재 공개 필드 전체**를 싣습니다. 이전에 값이 있다가 없어진 칸은 `null` 로 둡니다. 관찰 요소와 같은 가림(도구가 아는 비밀)·IPI 신호(`data.injection_suspected`) 경로를 지납니다.
+- 같은 노드·같은 의미면 같은 공개 번호를 씁니다(WS-105). 이름이 바뀌어 번호가 바뀐 것은 `removed` + `added` 로 나옵니다.
+- 위치(`bbox`)·점수(`score`)만 바뀐 것은 변경으로 세지 않습니다. `retained_ids` 의 요소는 옛 좌표·순위를 최신 값으로 다시 보내지 않습니다.
+- 바뀐 공개 요소가 없으면 `{"unchanged": true, "retained_ids": [...]}` 입니다. 이것은 공개 요소 목록이 같다는 뜻일 뿐이고, 조작에 효과가 없었다는 뜻이 아닙니다(체크·포커스처럼 요소 목록에 드러나지 않는 변화도 있습니다).
+- 누를 수 있는 id 는 `added ∪ changed ∪ retained_ids` 이고, 그 밖의 이전 id(`removed`·이전 관찰에만 있던 id)는 `E_TOCTOU_MISMATCH` + 재관찰로 거부됩니다. 수명 규칙은 `observe_page` 와 같습니다(가장 최근 응답에 실린 id 만, 응답에 실리지 않은 후보 id 는 등록하지 않음).
+
+**생략 조건** — 아래 중 하나면 증분을 통째로 싣지 않고(부분 발행·`truncated` 없음) 원래 조작 결과에 `reobserve_required=true` 를 붙입니다. 이미 `true` 인 값은 그대로 둡니다.
+
+- 변화가 큼: K = 추가 + 삭제 + 변경이 8 초과, 또는 2K 가 max(이전 수, 현재 수, 1) 초과. 수는 elements 와 반복 묶음 전용 id 를 한 번씩 셉니다.
+- 크기: 최종 직렬화한 증분이 4,000자 초과, 또는 응답 전체가 `--max-result-chars` 초과. 가림·IPI·창 보고까지 거친 최종 wire 로 잽니다.
+- 주소·문서·탭 변화: 기준 관찰을 수집하기 시작한 때부터 최상위 문서의 전체 URL 변화(해시·`pushState`/`replaceState` 왕복 포함)·새 문서(같은 URL 새로고침·리다이렉트)·팝업·탭 닫힘·활성 문맥 전환·epoch 변화를 누적해 봅니다. 확인 시점은 조작 전·조작 후·후보 관찰 종료·발행 확정 때입니다.
+- 문맥 불명: 반복 묶음·select 선택지 블록이 달라졌거나, 숨긴 control 라벨(`hidden_controls`)·오버레이(`overlay`) 블록이 있거나, 요소가 elements 와 반복 전용 사이를 옮겨 갔을 때입니다. 모르는 역할이나 관찰 스크립트가 먼저 자른 길이(이름 120·값 200 UTF-16 단위)의 글자도 여기에 듭니다. 네이티브 `<select>` 의 `select_option` 은 선택 표시가 바뀌므로 보통 여기서 생략됩니다.
+- 세대 불명: 같은 작업 공간의 다른 호출이 그사이 dispatch 했거나 관찰을 발행했을 때, 그리고 가림 재시도가 끝까지 흔들려 내용을 고정 문구로 바꾼 때입니다.
+
+기준이 없으면(서버 재시작 직후, 관찰 없이 바로 조작, 기준 뒤 다른 호출이 먼저 dispatch 함) 증분도 재관찰 표시도 없이 이전과 같은 응답입니다. 기준은 작업 공간마다 따로 둡니다.
+
+**비용** — 대상 조작마다 같은 옵션의 관찰 본문을 한 번 더 돕니다(엔진·디스패처 핀까지 격리한 사본에서, 직렬 구간 안). 측정값은 개발 보고서(`.hermes/state/ws104/report-dev.md`)에 있습니다.
+
 ## 고위험 액션 허용 (`serve --pre-approve`, `--mode`)
 
 무인 모드(기본)에서는 결제·주문·삭제·동의 같은 이름의 클릭, 폼 제출(`type_text(press_enter)`·폼 안 입력칸에서 `press_key("Enter")`·한 줄 입력칸에 줄바꿈 입력 — 아래 **입력칸의 Enter** 판정), 업로드·다운로드를 `E_HITL_UNATTENDED_BLOCKED`로 막습니다. 운영자가 서버를 띄울 때 `--pre-approve <액션>:<요소 이름>`(반복 가능, 예: `--pre-approve "click:결제 진행"`) 또는 `<액션>:*`로 미리 허용합니다. 차단 결과의 `data.pre_approve_hint`는 그 액션을 여는 값이고, 메시지 끝에 운영자용 안내가 붙습니다. `--mode interactive`는 차단 대신 승인 요청(`data.dialog`)을 돌려줍니다.

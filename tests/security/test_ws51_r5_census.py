@@ -41,6 +41,10 @@ REVIEWED = {
     # WS-81 data.hidden_controls[].kind — hidden_controls._parse 가 checkbox·radio 만 통과(CONTROL_VOCABULARY["kind"])
     ("kind", "perception/hidden_controls.py", "p['kind']"): "perception.hidden_controls._parse(checkbox·radio 만)",
     ("kind", "perception/hidden_controls.py", "e['kind']"): "perception.hidden_controls._parse(checkbox·radio 만)",
+    # WS-104 data.observation_delta.changed — 요소 dict 목록(어휘 문자열 아님). 내용 경로(CONTENT_PATHS — 관찰 요소와 같은
+    # 아는 비밀 가림·content_view·content_withheld)라 제어 키 면제를 타지 않는다.
+    ("changed", "perception/observation_delta.py", "[_shape(e1[eid], e0[eid]) for eid in changed]"):
+        "내용 경로(public_url.CONTENT_PATHS data.observation_delta) — 요소 dict 목록, 제어 어휘 면제 대상 아님(WS-104)",
     # WS-73 browser_batch data.batch.reason — interface.server_batch.REASONS(_Stop 가 assert, 어휘 포함은 test_ws73_batch_units)
     ("reason", "interface/server_batch.py", "reason"): "server_batch.REASONS(_Stop.__init__ assert)",
     ("reason", "interface/server_batch.py", "stop.reason"): "server_batch.REASONS(_Stop.reason)",

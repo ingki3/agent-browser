@@ -122,6 +122,9 @@ class WorkspaceIds:
     seq: int = 0
     #: 활성 표를 마지막으로 교체한 관찰의 dispatch 순번 — 이보다 앞선 관찰이 늦게 돌아오면 역전(패자 후보)
     published_seq: int = 0
+    #: WS-104(#313, --observe-delta 켬): 증분 기준 — 최종 발행한 외부 관찰 또는 채택한 증분의 불변 공개 뷰·옵션·감시 기록.
+    #: 꺼짐이면 늘 None(쓰지도 읽지도 않는다).
+    delta: Any = None
 
     def current(self, engine: Any) -> Optional[PublishedView]:
         view = self.view
@@ -161,6 +164,23 @@ class IdSource:
 
     def reuse_map(self, engine: Any) -> Dict[Any, str]:
         return self.table.reusable(engine)
+
+
+class _CandidateSource:
+    """WS-104: 증분 후보 엔진 사본의 번호 공급원 — 번호 유지 판정은 **활성 엔진**의 공개 표 기준(사본은 활성 엔진의 상태를 그대로
+    복사했으므로 같은 노드·같은 의미면 같은 공개 번호), 새 번호는 같은 서버 전체 할당원."""
+
+    def __init__(self, source: IdSource, owner: Any) -> None:
+        self.allocator = source.allocator
+        self.table = source.table
+        self._source = source
+        self._owner = owner
+
+    def fresh(self) -> str:
+        return self._source.fresh()
+
+    def reuse_map(self, engine: Any) -> Dict[Any, str]:
+        return self._source.reuse_map(self._owner)
 
 
 # ------------------------------------------------------------------ 호출 문맥
@@ -373,6 +393,37 @@ class PublicPerceptionEngine(_engine_cls()):  # type: ignore[misc]
     def register_external_handle(self, element_id: str, handle: Any) -> None:
         super().register_external_handle(element_id, handle)
         self._reg_seq[element_id] = self._dispatch_seq()
+
+    def candidate_copy(self) -> "PublicPerceptionEngine":
+        """WS-104: 증분 후보 관찰용 격리 사본 — 핸들 객체까지 복사한다(후보 관찰이 번호 유지로 핸들 칸을 제자리 고쳐도 활성
+        객체·노드 핀은 그대로). 번호 공급원(할당원·활성 표)은 공유한다(표는 읽기만, 번호는 서버 전체 비중복)."""
+        twin = copy.copy(self)
+        twins: Dict[int, Any] = {}
+
+        def dup(h: Any) -> Any:
+            got = twins.get(id(h))
+            if got is None:
+                got = twins[id(h)] = copy.copy(h)
+            return got
+
+        twin._handles = {eid: dup(h) for eid, h in self._handles.items()}
+        twin.node_keys = {eid: (nk[0], dup(nk[1])) for eid, nk in self.node_keys.items()}
+        twin.id_keys = dict(self.id_keys)
+        twin._spare = dict(self._spare)
+        twin._ever_published = set(self._ever_published)
+        twin._reg_seq = dict(self._reg_seq)
+        twin.id_groups = dict(self.id_groups)
+        twin._obs_info = {}
+        twin._keys_in_flight = None
+        if self.id_source is not None:
+            twin.id_source = _CandidateSource(self.id_source, self)
+        return twin
+
+    def adopt_candidate(self, twin: "PublicPerceptionEngine") -> None:
+        """WS-104: 채택한 증분 후보의 엔진 상태로 동기 교체(발행 확정 구간에서만 — 같은 epoch·같은 엔진 확인 뒤)."""
+        for name in ("_handles", "id_keys", "node_keys", "_spare", "_ever_published", "_reg_seq", "id_groups",
+                     "_last_recovery", "_last_latency_ms"):
+            setattr(self, name, getattr(twin, name))
 
     def bump_epoch(self, reason: str = "navigation") -> int:
         self.id_keys.clear()

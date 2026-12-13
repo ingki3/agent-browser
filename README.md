@@ -142,6 +142,12 @@ LLM 연동(`run` 명령)과 실환경 태스크 실행은 [docs/llm-agent.md](do
 
 설정은 주 서버(`serve`)가 시작할 때 읽습니다 — 바꾸면 주 서버를 다시 띄우십시오. `--attach` 로 붙는 serve 는 주 서버의 설정을 씁니다. 도메인 레코드(`credentials.yaml`)의 기본 입력 출처는 https 443 + 하위 도메인이고 다른 포트·http 는 레코드에 `origins:` 로 적습니다. 상세: [docs/security.md](docs/security.md#자격증명-다루기).
 
+**응답 옵션 (WS-104 #313 — 기본 꺼짐)**
+
+| 옵션 | 기본값 | 내용 |
+| :--- | :--- | :--- |
+| `--observe-delta` | 끔 | 조작 응답에 직전 관찰 대비 증분(`data.observation_delta`: `added`·`changed`·`removed`·`retained_ids`, 또는 `unchanged: true`)을 싣습니다. 새 id 는 다시 관찰하지 않고 바로 누를 수 있습니다. 주소·문서가 바뀌었거나 변화가 크면 싣지 않고 `reobserve_required=true`. 꺼져 있으면 응답이 이전과 바이트까지 같습니다. 봇 적용은 별도 결정. 상세: [docs/mcp-integration.md](docs/mcp-integration.md#증분-관찰-serve---observe-delta-ws-104-313) |
+
 ---
 
 ## 검증 요약

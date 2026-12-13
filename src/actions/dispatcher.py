@@ -7171,6 +7171,9 @@ class ActionDispatcher:
                 await self._register_field_value(target)
             # R1 B2: 반환 직전 확인(enter_tail_final)이 기준 실패 문구를 만들 기대값·가림 여부(사후조건 판정과 같은 params).
             self._enter_expect = (params.get("text"), bool(params.get(_CONCEAL_KEY)))
+            # WS-104(#313): 이 호출에서 확정한 민감·제출 여부(원래 params 가 아니라 실행 사본의 최종 값) — 증분 대상 판정용.
+            _owner_put("delta_input", (bool(params.get(_CONCEAL_KEY)) or bool(params.get(_SECRET_ORIGIN_KEY)),
+                                       bool(params.get("press_enter")) or "\n" in text or "\r" in text))
             if params.get("press_enter"):
                 # WS-91 (#246): Enter 를 보낼 그 노드의 정체·지금 값 — 관문보다 앞(관문과 키 사이 await 를 늘리지 않는다).
                 await self._enter_node_note(handle, params, target, fixed)
@@ -8019,6 +8022,7 @@ class ActionDispatcher:
             sensitive = sensitive or bool(info.get("s"))
             after = str(info.get("v") or "")
         self.last_key_sensitive = sensitive
+        _owner_put("key_sensitive", bool(sensitive))  # WS-104: 이 호출의 최종 민감 여부
         if sensitive and after is not None:
             # 이 노드를 다음 키의 sticky 기준으로 둔다(앞 기준 노드는 놓아 준다).
             old, self._sticky_key_node = getattr(self, "_sticky_key_node", None), node
@@ -8042,6 +8046,7 @@ class ActionDispatcher:
         # 키를 받는다(Frame 에는 .keyboard 가 없다, WS-30).
         top = self._top_page()
         self.last_key_sensitive = False
+        _owner_put("key_sensitive", False)  # WS-104: 키 뒤 판정이 바꾸면 그 값(last_key_sensitive 와 같은 값)
         frame_ctx = self.ctx.page if self.ctx.root_page is not None else None
         # WS-56 R2 B2: 사람 승인으로 연 키 입력 — 키를 받을 포커스 노드가 승인 때 잡은 그 노드(그 목적지)여야 한다.
         pin = self._current_pin()
@@ -8090,6 +8095,7 @@ class ActionDispatcher:
                                f"{_bounded_echo(repr(key), _KEY_ERROR_ECHO_CHARS)})"),
             )
         self._fence_disarm()
+        _owner_put("delta_key", key)  # WS-104(#313): 정규화한 키(별칭·조합키 정규화 뒤) — 제출 키 판정용
         data: Dict[str, Any] = {"key": key}
         # 키 뒤 곧바로 그 노드 값 읽기를 시작하고 이동 대기와 겹쳐 돌린다 — Enter 제출 직후의 평가는 새 문서가 올
         # 때까지 멈출 수 있어(실측) 기다리지 않고, 대기가 끝난 뒤 짧은 상한 안에서만 결과를 받는다.
@@ -8188,6 +8194,7 @@ class ActionDispatcher:
                 return
             info = {"s": True, "v": str(iso.get("v") or "")}
         self.last_key_sensitive = True
+        _owner_put("key_sensitive", True)  # WS-104
         value = str(info.get("v") or "")
         if value:
             from security.secret_registry import register_secret_values
