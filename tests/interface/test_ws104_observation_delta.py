@@ -5,7 +5,7 @@
 
 * 켜짐: 공개 observe → 펼치기 → 증분의 새 id 를 바로 누르면 선택 효과. 유지 id 정상. 폐기·미발행 후보·이전 세대 id 효과 0.
 * 생략(증분 없음 + reobserve_required=true): K>8·2K>max·증분>4,000자·봉투>상한·주소/문서/탭 변화(왕복 포함)·문맥 불명.
-* 기존 응답 그대로: 기준 없음(재시작), 대상 밖(Enter·민감 입력·좌표·hover), 실패·거부, batch·재생 안쪽.
+* 기존 응답 그대로: 기준 없음(재시작), 대상 밖(type_text·press_key·selector·좌표·hover — v4), 실패·거부, batch·재생 안쪽.
 """
 
 from __future__ import annotations
@@ -288,16 +288,6 @@ async def test_removed_id_has_no_effect(site):
         assert ok.success and await hits(p) == ["q6"]
 
 
-async def test_type_text_value_change_is_changed(site):
-    async with server(site, "/type") as (b, p):
-        a = await obs(b)
-        r = await call(b, "type_text", text="hello", **arg(a, "Query"))
-        assert r.success, r.error_message
-        d = delta(r)
-        assert d is not None and [c["name"] for c in d["changed"]] == ["Query"]
-        assert d["changed"][0]["value"] == "hello" and d["changed"][0]["element_id"] == ids(a)["Query"]
-
-
 # ------------------------------------------------------------------ 생략 경계 양쪽
 
 
@@ -495,7 +485,10 @@ async def test_non_target_actions_unchanged(site):
         assert delta(sc) is None
         a = await obs(b)
         tab = await call(b, "press_key", key="Tab")
-        assert tab.success and delta(tab) is not None
+        assert tab.success and delta(tab) is None  # v4: press_key·type_text 는 대상 밖(후속 이슈)
+        a = await obs(b)
+        ty = await call(b, "type_text", text="hello", **arg(a, "Query"))
+        assert ty.success and delta(ty) is None and ty.reobserve_required is False
 
 
 async def test_failure_and_refusal_same_as_off(site):

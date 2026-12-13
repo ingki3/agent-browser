@@ -190,6 +190,8 @@ REVIEWED = {
                                                                          "— 알려진 어휘만)",
     ("source", "browser/login_records.py", "source"): NOT_OUT + " (WS-58 로그인 기록 사건 종류 — login_ledger 파일·메모리)",
     ("source", "browser/login_watch.py", "source"): NOT_OUT + " (WS-58 조작권 감시 CDP 스크립트 본문 — 응답 출구 아님)",
+    ("source", "perception/observation_delta.py", "source"): NOT_OUT + " (WS-104 v4 submit 감시 CDP 새 문서 스크립트 본문 — "
+                                                                   "응답 출구 아님)",
     ("reason", "browser/chrome_cookies.py", "reason"): NOT_OUT + " (WS-59 _Skip 예외 속성 — 사람 CLI 가 SKIP_LABELS 고정 문구로 개수만 출력)",
     ("source", "security/hitl.py", "source"): "gate_basis.source — 판정 출처·문맥 신호 원천(TEXT·PATH·TOKEN_SOURCES) (R7)",
     # R8 — 속성 전달값 census(test_ws51_r8_census.py)로 어휘에 들어온 키의 동적 생산자.
@@ -326,6 +328,8 @@ ID_PRODUCERS = {
     ("browser/login_ledger.py", "secrets.token_hex(6)"): ("WS-59 로그인 기록 임시 파일 이름 — 출구 아님", None, None),
     ("browser/login_watch.py", "secrets.token_hex(6)"): ("WS-58 조작권 감시 격리 world 이름(CDP 내부) — 출구 아님", None, None),
     ("browser/login_watch.py", "secrets.token_hex(8)"): ("WS-58 조작권 감시 바인딩 이름(CDP 내부) — 출구 아님", None, None),
+    ("perception/observation_delta.py", "secrets.token_hex(6)"): ("WS-104 v4 submit 감시 바인딩 이름(CDP 내부) — 출구 아님",
+                                                                 None, None),
     ("recipes/saved_pages.py", "_secrets.token_hex(4)"): ("WS-61 기억한 페이지 id(p_+hex8 — 제어 키 면제·등록 제외 없이 "
                                                          "public_text 를 지나며 모양이 바뀌지 않음)·임시 파일 이름", None, None),
     ("interface/profile_cli.py", "secrets.token_hex(4)"): ("WS-59 import-cookies 프로필 잠금 server_id(잠금 파일·사람 CLI "

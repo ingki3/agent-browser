@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 #: 응답 data 키(계약 밖).
@@ -228,6 +228,8 @@ class Candidate:
     delta: Dict[str, Any]
     engine: Any
     pins: Dict[str, Any]
+    #: v4: 이 호출의 판정값 — 공개 확정 직전에 제출·이동 감시를 한 번 더 본다
+    verdict: Any = None
 
     def payload(self, original: Any, scan_chars: int) -> Any:
         """원래 조작 결과 data(원본) + 증분 키(새 dict — 원본 불변). 기존 IPI 신호가 있으면 증분 글자 검사를 합친다."""
@@ -246,17 +248,21 @@ class Candidate:
 
 
 class DocWatch:
-    """페이지 하나의 최상위 문서 이동(전체 URL — 해시·history 왕복·같은 URL 새 문서 포함)·팝업·닫힘을 센다.
+    """페이지 하나의 최상위 문서 이동(전체 URL — 해시·history 왕복·같은 URL 새 문서 포함)·팝업·닫힘을 센다(count).
 
     Playwright 는 같은 문서 이동(pushState·replaceState·해시)에도 framenavigated 를 낸다. 기준 관찰 수집 시작 전에 붙이고
-    떼지 않는다(끊김 없음). 수가 기준 때와 다르면 그 사이 주소·문서·탭이 바뀐 것 — 증분을 생략한다."""
+    떼지 않는다(끊김 없음). 수가 기준 때와 다르면 그 사이 주소·문서·탭이 바뀐 것 — 증분을 생략한다.
+    v4: 이 페이지(모든 프레임)의 **문서 이동 요청**(이동 시작 — form.submit()·링크·리다이렉트, 커밋 전·취소 포함)은 navs 로 따로
+    센다. 판정 구간(입력 전~공개 확정) 사이에 하나라도 있으면 제출·이동 양성이다."""
 
     def __init__(self, page: Any) -> None:
         self.page = page
         self.count = 0
+        self.navs = 0
         page.on("framenavigated", self._nav)
         page.on("popup", self._bump)
         page.on("close", self._bump)
+        page.on("request", self._request)
 
     def _nav(self, frame: Any) -> None:
         if getattr(frame, "parent_frame", None) is None:
@@ -265,6 +271,212 @@ class DocWatch:
     def _bump(self, *_: Any) -> None:
         self.count += 1
 
+    def _request(self, request: Any) -> None:
+        try:
+            started = bool(request.is_navigation_request())
+        except Exception:  # noqa: BLE001 - 판단 못 함은 이동 시작으로(양성) 본다
+            started = True
+        if started:
+            self.navs += 1
+
+
+# ------------------------------------------------------------------ v4: 호출별 판정값(ON 전용)
+
+#: 가림 대상(민감) 칸 — 비밀번호, 비밀·카드 자동완성. 실행 노드·연결 control·조작 뒤 포커스에 같은 규칙.
+_SENSITIVE_JS = """const SENS = (x) => {
+  if (!x || x.nodeType !== 1) return false;
+  if (x.tagName === 'INPUT' && String(x.type || '').toLowerCase() === 'password') return true;
+  const ac = String(x.getAttribute('autocomplete') || '').toLowerCase().split(/\\s+/);
+  return ac.some((k) => k === 'current-password' || k === 'new-password' || k === 'one-time-code' || k.indexOf('cc-') === 0);
+};"""
+
+#: 실행 노드(this — 격리 world 에서 Playwright 대상과 결속한 노드)와 연결 control 의 성격. s: 폼 소유자가 있는 submit/default
+#: (type 생략 button)/image control 이 하나라도 있음, p: 가림 대상이 하나라도 있음. 연결: 라벨이면 그 control, 라벨 안이면 그
+#: 라벨과 control, button·input 안이면 그 control(눌림이 그리로 간다).
+NATURE_FN = "function () {\n" + _SENSITIVE_JS + """
+  const SUB = (x) => {
+    if (!x || x.nodeType !== 1 || !x.form) return false;
+    const t = String(x.type || '').toLowerCase();
+    return (x.tagName === 'BUTTON' && t === 'submit') || (x.tagName === 'INPUT' && (t === 'submit' || t === 'image'));
+  };
+  const nodes = [this];
+  const add = (x) => { if (x && nodes.indexOf(x) < 0) nodes.push(x); };
+  if (this.tagName === 'LABEL') add(this.control);
+  const lab = this.closest ? this.closest('label') : null;
+  if (lab) { add(lab); add(lab.control); }
+  add(this.closest ? this.closest('button, input') : null);
+  return {s: nodes.some(SUB), p: nodes.some(SENS)};
+}"""
+
+#: 조작 뒤 포커스(열린 shadow 안까지): 1 = 가림 대상 아님, 2 = 가림 대상, 0 = 판단 불가(프레임 안 포커스).
+_FOCUS_EXPR = "(() => {\n" + _SENSITIVE_JS + """
+  let a = document.activeElement;
+  while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+  if (!a || a === document.body || a === document.documentElement) return 1;
+  if (a.tagName === 'IFRAME' || a.tagName === 'FRAME') return 0;
+  return SENS(a) ? 2 : 1;
+})()"""
+
+#: 격리 world 의 submit 감시(캡처 단계 — 페이지가 preventDefault 로 취소한 제출·requestSubmit·합성 submit 까지). 페이지 world 의
+#: 프로토타입·이벤트 흐름은 바꾸지 않는다. 바인딩 이름은 이 world 에만 노출된다(Runtime.addBinding executionContextName).
+_SUBMIT_JS = """(() => {
+  if (window.__abDeltaSubmitWatch) return 1;
+  const B = globalThis[__BINDING__];
+  if (typeof B !== 'function') return 0;
+  window.__abDeltaSubmitWatch = 1;
+  window.addEventListener('submit', () => { try { B('s'); } catch (e) {} }, true);
+  return 1;
+})()"""
+
+
+def _frame_ids(tree: Dict[str, Any]) -> List[str]:
+    out: List[str] = []
+    stack = [tree]
+    while stack:
+        node = stack.pop(0)
+        fid = (node.get("frame") or {}).get("id")
+        if fid:
+            out.append(str(fid))
+        stack.extend(node.get("childFrames") or [])
+    return out
+
+
+class SubmitWatch:
+    """페이지 하나의 submit 이벤트 수(count) — 격리 world 리스너가 바인딩으로 알린다(동기 확인 가능, 공개 확정 직전까지).
+
+    ensure(doc): 지금 문서의 모든 프레임에 설치(이미 이 문서·같은 프레임 수면 왕복 0). 새 문서·새 프레임에는 새 문서 스크립트로
+    붙는다. 설치하지 못한 프레임(다른 출처 iframe 등)이 있거나 프레임 수가 바뀌면 판정 불명(False)."""
+
+    WORLD = "agent-browser-delta-submit"
+
+    def __init__(self, page: Any) -> None:
+        import secrets
+
+        self.page = page
+        self.count = 0
+        self.session: Any = None
+        self.binding = "__abDeltaSubmit" + secrets.token_hex(6)
+        self.doc: Optional[int] = None
+        self.frames = -1
+        self.context_id: Optional[int] = None
+
+    def _called(self, event: Any) -> None:
+        if isinstance(event, dict) and event.get("name") == self.binding:
+            self.count += 1
+
+    def _source(self) -> str:
+        return _SUBMIT_JS.replace("__BINDING__", json.dumps(self.binding))
+
+    def frames_same(self) -> bool:
+        try:
+            return self.doc is not None and len(self.page.frames) == self.frames
+        except Exception:  # noqa: BLE001
+            return False
+
+    async def ensure(self, doc: int) -> bool:
+        if self.session is not None and self.doc == doc and self.frames_same():
+            return True
+        self.doc = None
+        try:
+            session = self.session
+            source = self._source()
+            if session is None:
+                session = await self.page.context.new_cdp_session(self.page)
+                session.on("Runtime.bindingCalled", self._called)
+                await session.send("Runtime.enable")  # 없으면 이름 붙인 world 에 바인딩이 노출되지 않는다(실측)
+                await session.send("Runtime.addBinding", {"name": self.binding, "executionContextName": self.WORLD})
+                await session.send("Page.addScriptToEvaluateOnNewDocument", {"source": source, "worldName": self.WORLD})
+                self.session = session
+            ids = _frame_ids((await session.send("Page.getFrameTree")).get("frameTree") or {})
+            if not ids or len(ids) != len(self.page.frames):
+                return False
+            main: Optional[int] = None
+            for fid in ids:
+                world = await session.send("Page.createIsolatedWorld", {"frameId": fid, "worldName": self.WORLD})
+                cid = int(world["executionContextId"])
+                out = await session.send("Runtime.evaluate", {"expression": source, "contextId": cid,
+                                                              "returnByValue": True})
+                if out.get("exceptionDetails") or (out.get("result") or {}).get("value") != 1:
+                    return False
+                if main is None:
+                    main = cid
+        except Exception:  # noqa: BLE001 - 설치 실패 = 판정 불명(증분 생략, 조작은 그대로)
+            return False
+        self.frames, self.doc, self.context_id = len(ids), doc, main
+        return True
+
+    async def focus_sensitive(self) -> Optional[bool]:
+        """조작 뒤 포커스가 가림 대상인가(최상위 문서 격리 world). 판단 불가면 None."""
+        if self.session is None or self.context_id is None:
+            return None
+        try:
+            out = await self.session.send("Runtime.evaluate", {"expression": _FOCUS_EXPR, "contextId": self.context_id,
+                                                               "returnByValue": True})
+        except Exception:  # noqa: BLE001
+            return None
+        got = (out.get("result") or {}).get("value") if not out.get("exceptionDetails") else None
+        return {1: False, 2: True}.get(got) if isinstance(got, int) else None
+
+
+@dataclass
+class Verdict:
+    """한 외부 호출의 판정값 누적(ON 에서만 만든다 — 호출의 CALL_OWNER 에 클래스 키로 둔다).
+
+    승인: 게이트 판정마다(최초·실행 직전 재판정·승인 뒤 재검사) (허용, HIGH) 를 더한다 — 뒤의 음성이 앞의 양성·불명을 지우지
+    않는다. 제출·민감: 실행 노드·연결 control 의 성격(입력 전 격리 판독)과 입력 전~공개 확정 사이의 submit 이벤트·문서 이동 요청.
+    확정 음성(승인 경로 없음·제출 없음·민감 아님)일 때만 통과다. 미확인(None)은 불명 — 통과하지 않는다."""
+
+    watch: Any = None
+    navs: int = -1
+    submit: Any = None
+    submit_mark: Optional[int] = None
+    decisions: List[Tuple[bool, bool]] = field(default_factory=list)
+    #: 실제 승인 증표·저장 정책·elicitation 사용(실행 직전 서버 값). None = 확인 전
+    approved: Optional[bool] = None
+    #: (submit/default/image, 가림 대상) — 입력 전 실행 노드 판독. None = 불명
+    nature: Optional[Tuple[bool, bool]] = None
+    #: 입력 전 판독한 노드 (frameId, backendNodeId)
+    node: Optional[Tuple[str, int]] = None
+    #: 실제 입력한 노드(click — 게이트 묶음이 대조한 노드). None = 불명
+    executed: Optional[Tuple[str, int]] = None
+
+    def record(self, decision: Any) -> None:
+        risk = getattr(getattr(decision, "risk", None), "value", None)
+        self.decisions.append((getattr(decision, "allowed", False) is True, risk not in ("low", "medium")))
+
+    def approvals_negative(self) -> bool:
+        return self.approved is False and bool(self.decisions) and all(ok and not high for ok, high in self.decisions)
+
+    def clean(self) -> bool:
+        """지금까지 submit 이벤트·문서 이동 요청 0, 감시 프레임 그대로(동기 — 공개 확정 때도 부른다)."""
+        sub = self.submit
+        return (sub is not None and self.submit_mark is not None and sub.count == self.submit_mark
+                and sub.frames_same() and self.watch is not None and self.watch.navs == self.navs)
+
+
+class HitlTap:
+    """ON 서버의 게이트 판정을 그대로 돌려주며, 이 호출에 판정값 기록(Verdict)이 있으면 결과를 더한다(판정 입력·결과 불변)."""
+
+    def __init__(self, gate: Any) -> None:
+        self.__dict__["_gate"] = gate
+
+    def evaluate(self, ctx: Any) -> Any:
+        decision = self._gate.evaluate(ctx)
+        from actions.dispatcher import CALL_OWNER
+
+        owner = CALL_OWNER.get()
+        verdict = owner.get(Verdict) if isinstance(owner, dict) else None
+        if verdict is not None:
+            verdict.record(decision)
+        return decision
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.__dict__["_gate"], name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(self.__dict__["_gate"], name, value)
+
 
 __all__ = ["Baseline", "Candidate", "ObserveStart", "CONTEXT_KEYS", "COMPARE_FIELDS", "DELTA_KEY", "DELTA_MAX_CHARS", "DocWatch", "K_MAX", "KNOWN_ROLES",
+           "HitlTap", "NATURE_FN", "SubmitWatch", "Verdict",
            "View", "compute_delta", "fits", "merge_signal", "project", "published_ids"]

@@ -168,9 +168,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     serve.add_argument(
         "--observe-delta", dest="observe_delta", action="store_true",
-        help=("조작 응답에 증분 관찰(data.observation_delta)을 싣기(WS-104, 기본 꺼짐). click·check_box·select_option·"
-              "비민감 type_text·비제출 press_key 뒤 직전 관찰과 비교한 추가·변경·삭제·유지 id — 새 id 는 바로 누를 수 있다. "
-              "주소·문서가 바뀌었거나 변화가 크면 싣지 않고 reobserve_required=true."),
+        help=("조작 응답에 증분 관찰(data.observation_delta)을 싣기(WS-104, 기본 꺼짐). element_id 로 성공한 click·check_box·"
+              "select_option 중 승인·제출·민감이 아닌 것만, 직전 관찰과 비교한 추가·변경·삭제·유지 id — 새 id 는 바로 누를 수 "
+              "있다. 주소·문서가 바뀌었거나 변화가 크면 싣지 않고 reobserve_required=true."),
     )
     serve.add_argument(
         "--no-recipes",

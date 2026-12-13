@@ -32,11 +32,11 @@ class ToolsMixin:
                                        ActionType.WAIT_FOR})
     #: WS-75: 가린 사본(③)을 만든 뒤 레지스트리 version 이 바뀌었을 때 원본에서 다시 만드는 최대 횟수(첫 시도 포함).
     _MASK_ATTEMPTS = 3
-    #: WS-104(#313): 조작 응답 증분 관찰(serve --observe-delta). 기본 꺼짐 — 꺼지면 아래 증분 경로를 하나도 타지 않는다.
+    #: WS-104(#313): 조작 응답 증분 관찰(serve --observe-delta). 기본 꺼짐 — 호출 입구(_route_tool_call)에서 한 번 고르고, 꺼지면
+    #: 증분 함수·리스너·판정 기록·후보·await 를 하나도 타지 않는다.
     observe_delta = False
-    #: 증분 대상 조작(외부 단건으로 성공한 것만 — 좌표 click·Enter 계열·민감 입력·치유·승인은 실행 뒤 최종 값으로 뺀다).
-    _DELTA_ACTIONS = frozenset({ActionType.CLICK, ActionType.CHECK_BOX, ActionType.SELECT_OPTION, ActionType.TYPE_TEXT,
-                                ActionType.PRESS_KEY})
+    #: 증분 대상 조작(v4 확정): 실제 id 경로의 click(element_id)·check_box·select_option. 기준 소비도 이 셋만.
+    _DELTA_ACTIONS = frozenset({ActionType.CLICK, ActionType.CHECK_BOX, ActionType.SELECT_OPTION})
 
     def tool_entry(self, name: str) -> Any:
         """WS-52 도구 시작 장벽 — 모든 도구 진입점이 await 전에 동기적으로 든다(with).
@@ -249,6 +249,10 @@ class ToolsMixin:
                     return await self._route_tool_call(name, arguments)
 
     async def _route_tool_call(self, name: str, arguments: Dict[str, Any]) -> ActionResult:
+        # WS-104 v4: 입구 한 번의 분기 — 꺼짐(기본)은 증분 처리기 없이 기존 경로. 아래 본문의 증분 자리는 이 값(지역)만 본다.
+        return await self._route_body(name, arguments, self.observe_delta is True)
+
+    async def _route_body(self, name: str, arguments: Dict[str, Any], delta_on: bool) -> ActionResult:
         from interface.on_demand import SWITCH_WAIT_S
 
         capture: Dict[str, Any] = {}
@@ -284,6 +288,8 @@ class ToolsMixin:
                 result = refused_early
             elif self._window is not None and action_from_tool(name) is ActionType.WAIT_FOR:
                 result = await self._call_wait_tool(name, arguments, capture)
+            elif delta_on:
+                result = await self._call_tool(name, arguments, capture, True)
             else:
                 result = await self._call_tool(name, arguments, capture)
             if capture and capture["gen"] != self._pixel_gen:
@@ -347,7 +353,7 @@ class ToolsMixin:
             layers = self._extract_layers_of(action, result)
             original = result.data
             # WS-104: 증분 후보가 있으면 원본 + 증분에서 가림·IPI·크기 맞춤을 한다(꺼짐이면 source 는 원본 그대로).
-            delta = self._delta_take(action, result) if self.observe_delta else None
+            delta = self._delta_take(action, result) if delta_on else None
             source = original if delta is None else delta.payload(original, scan_chars)
             withheld = False
             version = secret_registry.version()
@@ -386,8 +392,10 @@ class ToolsMixin:
             # WS-105: 실패할 수 있는 정리(이동 범위 닫기)를 마친 **뒤** 동기 구간에서 발행 — 이 뒤로 await 가 없다.
             await navigation_scope.aclose()
             if delta is not None:
-                # WS-104: publish_if_current — 최종 직렬화 크기·세대·문서가 맞을 때만 확정, 아니면 증분 없는 원본으로 되돌림.
+                # WS-104: publish_if_current — 최종 직렬화 크기·세대·문서·판정 감시가 맞을 때만 확정, 아니면 증분 없는 원본으로.
                 result = self._delta_publish(delta, result, original, action, max_chars, scan_chars, layers, withheld)
+            if delta_on:
+                return self._delta_publish_observation(action, result)
             return self._publish_observation(action, result)
         finally:
             try:
@@ -513,8 +521,6 @@ class ToolsMixin:
         self._publish_view(table, engine, visible, seq)
         if owner is not None and not reversed_:
             owner.commit_observe_pins(holder.get("pins"))  # 역전(같은 대상)이면 승자가 확정한 핀을 그대로 둔다
-        if self.observe_delta:
-            self._delta_note_observe(holder, table, engine, seq, reversed_, visible)
         return result
 
     @staticmethod
@@ -577,8 +583,9 @@ class ToolsMixin:
         """조작 전(직렬 구간, dispatch 순번을 올린 직후). 외부 최외곽 호출만.
 
         * observe_page: 수집 **전** 감시를 붙이고 시작 수·주소·옵션을 발행 자리에 둔다(기준은 발행 때 만든다).
-        * 대상 조작: 기준을 소비한다(바로 다음 dispatch 한 번에만 잇는다). 기준 없음·다른 순번이면 None(기존 응답 그대로),
-          기준 뒤 주소·문서·탭·문맥이 바뀌었으면 생략 표시. 반환: (발행 자리, 기준 또는 None(생략), 조작 순번)."""
+        * click·check_box·select_option: 기준을 소비한다(바로 다음 dispatch 한 번에만 잇는다 — 대상 자격과 따로). 기준 없음·다른
+          순번이면 None(기존 응답 그대로), 기준 뒤 주소·문서·탭·문맥이 바뀌었으면 기준 자리 None(자격이 확정되면 생략 표시).
+          반환: (발행 자리, 기준 또는 None, 조작 순번)."""
         from perception.public_ids import external_holder, outermost
 
         holder = external_holder()
@@ -589,13 +596,27 @@ class ToolsMixin:
             return None
         if action not in self._DELTA_ACTIONS:
             return None
-        if action is ActionType.CLICK and (params.get("x") is not None or params.get("y") is not None):
-            return None  # 좌표 click 은 대상 밖
         table = self._public_table()
         base, table.delta = table.delta, None
         if base is None or base.seq + 1 != table.seq:
             return None
         return holder, (base if self._delta_same_doc(base) else None), table.seq
+
+    def _delta_target(self, action: Any, params: Dict[str, Any]) -> Any:
+        """v4 대상: 실제 id 경로(공개 @e id — selector·좌표 없음)의 click·check_box·select_option, 최상위 문서. 대상이면 그 핸들."""
+        from perception.public_ids import PUBLIC_PREFIX
+
+        if action not in self._DELTA_ACTIONS or params.get("selector") or params.get("x") is not None \
+                or params.get("y") is not None:
+            return None
+        eid = params.get("element_id")
+        ctx = getattr(self._dispatcher, "ctx", None)
+        engine = self._engine
+        if not isinstance(eid, str) or not eid.startswith(PUBLIC_PREFIX) or ctx is None or engine is None \
+                or getattr(ctx, "root_page", None) is not None:
+            return None
+        handle = engine.get_handle(eid)
+        return handle if handle is not None and getattr(handle, "css_path", "") else None
 
     def _delta_observe_start(self, params: Dict[str, Any]) -> Any:
         ctx = getattr(self._dispatcher, "ctx", None)
@@ -636,53 +657,156 @@ class ToolsMixin:
                                page=start.page, epoch=engine.epoch, watch=start.watch, count=start.count,
                                url=start.url, opts=start.opts)
 
-    def _delta_eligible(self, action: Any, result: ActionResult, approved: bool) -> bool:
-        """실행 중 확정한 최종 값으로 본 대상 여부(원래 params 가 아니다). 미확정·치유·승인·제출·민감이면 False."""
+    def _delta_publish_observation(self, action: Any, result: ActionResult) -> ActionResult:
+        """켜짐: 기존 발행(_publish_observation 그대로) 뒤, 이 외부 관찰이 활성 표를 바꿨으면 다음 증분의 기준을 둔다."""
+        from perception.public_ids import external_holder, outermost, visible_ids
+
+        holder = external_holder()
+        if holder is None or not outermost() or action is not ActionType.OBSERVE_PAGE or holder.get("seq") is None:
+            return self._publish_observation(action, result)
+        table = self._public_table()
+        view, published = table.view, table.published_seq
+        out = self._publish_observation(action, result)
+        if out is result and result.success and table.view is not view:
+            seq = int(holder["seq"])
+            self._delta_note_observe(holder, table, self._engine, seq, seq < published,
+                                     visible_ids(result.data) or frozenset())
+        return out
+
+    async def _delta_gated(self, name: str, arguments: Dict[str, Any], action: ActionType, params: Dict[str, Any],
+                           approval_id: Any) -> ActionResult:
+        """켜짐 전용 실행 처리기(_call_tool 이 입구 값으로 고른다). 기존 manual → HITL → 실행 순서·인자·fence 를 그대로 두고,
+        앞(관문 전)에 기준 소비·판정 기록 준비, 뒤(fence 종료 뒤)에 격리 후보를 붙인다 — 관문과 입력 사이에 await 를 더하지 않는다."""
+        pre = self._delta_before(action, params)
+        manual = await self._manual_site_gate(action, params)
+        if manual is not None:
+            return manual
+        verdict = await self._delta_verdict(pre, action, params)
+        self._pending_gate_basis = None
+        self._used_approval = None
+        self._approval_via = None
+        self._approval_pin = None
+        await self._gate_fence_begin(action, params)
+        try:
+            blocked = await self._check_hitl(action, params, approval_id=approval_id)
+            if blocked is not None:
+                await self._drop_approval_pin()
+                return blocked
+            if verdict is not None:
+                # 실제 승인 증표 소비·저장 정책·elicitation 수락(이 호출에서 정해진 서버 값 — 요청 인자·설정으로 추정하지 않는다)
+                verdict.approved = self._used_approval is not None or self._approval_via is not None
+            result = await self._run_gated_action(name, arguments, action, params)
+            if verdict is not None and action is ActionType.CLICK:
+                bound = self._dispatcher.__dict__.get("_fence_bound")  # 게이트 묶음이 대조하고 실제로 누른 노드
+                verdict.executed = tuple(bound[1]) if isinstance(bound, tuple) and len(bound) == 2 else None
+        finally:
+            self._gate_fence_end()
+        await self._delta_prepare(pre, verdict, action, params, result)
+        return result
+
+    async def _delta_verdict(self, pre: Optional[tuple], action: Any, params: Dict[str, Any]) -> Any:
+        """관문 전(입력 전): 대상이면 이 호출의 판정 기록(Verdict)을 CALL_OWNER 에 두고 감시·실행 노드 성격 판독을 시작한다.
+        기준이 소비되지 않았거나(기준 없음 — 응답 불변) 대상이 아니면 None — 아무것도 읽지 않는다."""
+        if pre is None:
+            return None
+        handle = self._delta_target(action, params)
         from actions.dispatcher import CALL_OWNER
 
-        if not result.success or result.healed or approved or result.popup_tab_id:
-            return False
-        owner = CALL_OWNER.get() or {}
-        if action is ActionType.TYPE_TEXT:
-            return owner.get("delta_input") == (False, False)
-        if action is ActionType.PRESS_KEY:
-            key = owner.get("delta_key")
-            if not isinstance(key, str) or not key or "\n" in key or "\r" in key:
-                return False
-            if any(part in ("Enter", "NumpadEnter") for part in key.split("+")):
-                return False
-            return owner.get("key_sensitive") is False and "after_enter" not in result.data
-        return True
+        owner = CALL_OWNER.get()
+        if handle is None or owner is None:
+            return None
+        from perception.observation_delta import HitlTap, SubmitWatch, Verdict
 
-    async def _delta_prepare(self, pre: Optional[tuple], action: Any, result: ActionResult, approved: bool) -> None:
-        """조작 뒤·후보 종료 확인과 격리 후보 관찰(직렬 구간 안, 최대 한 번). 결과는 발행 자리(holder["delta"])에만 둔다 —
-        후보(Candidate) 또는 False(생략: 재관찰 유도)."""
-        if pre is None:
+        if self._hitl is not None and not isinstance(self._hitl, HitlTap):
+            self._hitl = HitlTap(self._hitl)  # 켜진 서버만 — 판정 입력·결과는 그대로, 호출의 기록에 더하기만
+        page = self._dispatcher.ctx.page
+        watch = self._delta_watch(page)
+        verdict = Verdict(watch=watch, navs=watch.navs if watch is not None else -1)
+        owner[Verdict] = verdict
+        if watch is None:
+            return verdict
+        subs = self.__dict__.setdefault("_delta_submits", {})
+        sub = subs.get(id(page))
+        if sub is None or sub.page is not page:
+            for key in [k for k, w in subs.items() if self._delta_page_closed(w.page)]:
+                subs.pop(key, None)
+            sub = subs[id(page)] = SubmitWatch(page)
+        verdict.submit = sub
+        if await sub.ensure(watch.count):
+            verdict.submit_mark = sub.count
+        verdict.nature, verdict.node = await self._delta_nature(handle)
+        return verdict
+
+    async def _delta_nature(self, handle: Any) -> tuple:
+        """실행 노드·연결 control 의 성격((submit, 민감), (frameId, backendNodeId)) — 게이트 격리 판독과 같은 결속(css + 상자).
+        못 읽으면 (None, None)."""
+        from perception.observation_delta import NATURE_FN
+
+        disp = self._dispatcher
+        css = getattr(handle, "css_path", "") or ""
+        try:
+            locator = disp._locator_for(handle)
+            if not css or await locator.count() == 0:
+                return None, None
+            need_box = bool(getattr(handle, "is_shadow", False) and handle.name) \
+                or await disp.ctx.page.locator(css).count() != 1
+            info, ident = await disp._iso_on_target(css, locator, need_box, NATURE_FN, want_backend=True)
+        except Exception:  # noqa: BLE001 - 판정 불명
+            return None, None
+        if not isinstance(info, dict) or ident[3] or not isinstance(info.get("s"), bool) \
+                or not isinstance(info.get("p"), bool):
+            return None, None
+        return (info["s"], info["p"]), (str(ident[1]), int(ident[2]))
+
+    async def _delta_qualified(self, verdict: Any, action: Any, params: Dict[str, Any], result: ActionResult) -> bool:
+        """실행 뒤 자격: 성공·치유 아님·팝업 아님, 승인 경로 확정 음성, 실행 노드 성격(제출·민감) 확정 음성이고 실제 실행 노드와
+        같은 노드, 입력 전부터 지금까지 submit 이벤트·문서 이동 요청 0, 조작 뒤 포커스가 가림 대상 아님. 하나라도 불명이면 False."""
+        if not result.success or result.healed or result.popup_tab_id:
+            return False
+        signals = result.data.get("signals") if isinstance(result.data, dict) else None
+        if isinstance(signals, list) and "navigation_started" in signals:
+            return False
+        if not verdict.approvals_negative() or verdict.nature != (False, False) or not verdict.clean():
+            return False
+        if action is ActionType.CLICK:
+            if verdict.executed is None or verdict.executed != verdict.node:
+                return False
+        else:
+            handle = self._delta_target(action, params)
+            nature, node = await self._delta_nature(handle) if handle is not None else (None, None)
+            if nature != (False, False) or node != verdict.node:
+                return False
+        if await verdict.submit.focus_sensitive() is not False:
+            return False
+        return verdict.clean()
+
+    async def _delta_prepare(self, pre: Optional[tuple], verdict: Any, action: Any, params: Dict[str, Any],
+                             result: ActionResult) -> None:
+        """fence 종료 뒤(직렬 구간 안, 최대 한 번): 자격이 확정 음성일 때만 격리 후보 관찰. 결과는 발행 자리(holder["delta"])에만 —
+        후보(Candidate) 또는 판정 기록(Verdict — 생략: 재관찰 유도). 자격 미달·불명이면 아무것도 두지 않는다(원래 응답)."""
+        if pre is None or verdict is None:
             return
         holder, base, seq = pre
-        if base is None:
-            holder["delta"] = False
-            return
-        if not self._delta_eligible(action, result, approved):
-            return  # 대상 밖 — 기존 응답 그대로(기준은 이미 소비)
+        if not await self._delta_qualified(verdict, action, params, result):
+            return  # 대상 밖·승인·제출·민감·불명 — 기존 응답 그대로(기준은 이미 소비)
         from perception.observation_delta import Candidate, compute_delta, project
 
         table = self._public_table()
-        holder["delta"] = False
-        if table.seq != seq or not self._delta_same_doc(base):
+        holder["delta"] = verdict
+        if base is None or table.seq != seq or not self._delta_same_doc(base):
             return
         try:
             observed, twin, pins = await self._delta_candidate(base)
         except Exception:  # noqa: BLE001 - 후보 실패는 증분 생략(조작 결과는 그대로)
             logger.debug("증분 후보 관찰 실패", exc_info=True)
             return
-        if table.seq != seq or not self._delta_same_doc(base) or not observed.success:
+        if table.seq != seq or not self._delta_same_doc(base) or not observed.success or not verdict.clean():
             return
         view = project(observed.data)
         delta, _why = compute_delta(base.view, view)
         if delta is None:
             return
-        holder["delta"] = Candidate(base=base, seq=seq, view=view, delta=delta, engine=twin, pins=pins)
+        holder["delta"] = Candidate(base=base, seq=seq, view=view, delta=delta, engine=twin, pins=pins, verdict=verdict)
 
     async def _delta_candidate(self, base: Any) -> tuple:
         """격리 후보 관찰: 엔진 사본(핸들 객체까지)과 디스패처 얕은 사본(핀·문맥 사본)에서 관찰 본문만 돈다 — call_tool 재귀·
@@ -701,8 +825,10 @@ class ToolsMixin:
         return observed, twin_engine, pins
 
     def _delta_take(self, action: Any, result: ActionResult) -> Any:
-        """꼬리가 끝난 뒤(가림·크기 맞춤 전): 관찰이면 원본을 기준용으로 남기고, 조작이면 준비한 후보를 꺼낸다. 생략 표시면
-        원래 조작 결과에 reobserve_required=true(기존 true 는 내리지 않는다). 실패로 바뀐 결과는 기존 그대로."""
+        """꼬리가 끝난 뒤(가림·크기 맞춤 전): 관찰이면 원본을 기준용으로 남기고, 조작이면 준비한 후보를 꺼낸다. 생략 표시(판정
+        기록)면 원래 조작 결과에 reobserve_required=true(기존 true 는 내리지 않는다) — 그새 제출·이동이 보였으면 원래 응답 그대로.
+        실패로 바뀐 결과는 기존 그대로."""
+        from perception.observation_delta import Candidate
         from perception.public_ids import external_holder
 
         holder = external_holder()
@@ -716,21 +842,25 @@ class ToolsMixin:
         got = holder.pop("delta", None)
         if got is None or not result.success:
             return None
-        if got is False:
-            result.reobserve_required = True
+        if not isinstance(got, Candidate):
+            if got.clean():
+                result.reobserve_required = True
             return None
         return got
 
     def _delta_publish(self, cand: Any, result: ActionResult, original: Any, action: Any, max_chars: int,
                        scan_chars: int, layers: Any, withheld: bool) -> ActionResult:
-        """publish_if_current(동기 — 이 안에 await 없음): 조작 순번·기준 발행 객체·엔진/디스패처·epoch·문서가 그대로이고 가림
-        (내용 생략 아님)·최종 직렬화 크기(증분 ≤ 4,000자, 봉투 ≤ 설정 상한)가 맞을 때만 핸들·핀·표·다음 기준을 교체한다.
-        아니면 증분 없는 원본에서 다시 맞추고 reobserve_required=true(후보 전용 등록·신호 0)."""
+        """publish_if_current(동기 — 이 안에 await 없음): 조작 순번·기준 발행 객체·엔진/디스패처·epoch·문서가 그대로이고, 입력 전부터
+        지금까지 submit 이벤트·문서 이동 요청이 없고, 가림(내용 생략 아님)·최종 직렬화 크기(증분 ≤ 4,000자, 봉투 ≤ 설정 상한)가
+        맞을 때만 핸들·핀·표·다음 기준을 교체한다. 아니면 증분 없는 원본에서 다시 맞춘다 — 제출·이동이 보였으면 원래 응답 그대로,
+        그 밖은 reobserve_required=true(후보 전용 등록·신호 0)."""
         import json
 
         from interface.server_envelope import envelope_dict
         from perception.observation_delta import DELTA_KEY, Baseline, fits, published_ids
 
+        if not cand.verdict.clean():
+            return self._delta_drop(result, original, action, max_chars, scan_chars, layers, reobserve=False)
         table = self._public_table()
         base = cand.base
         ok = (result.success and not withheld and table.seq == cand.seq and table.view is base.published
@@ -754,15 +884,15 @@ class ToolsMixin:
         return result
 
     def _delta_drop(self, result: ActionResult, original: Any, action: Any, max_chars: int, scan_chars: int,
-                    layers: Any) -> ActionResult:
+                    layers: Any, reobserve: bool = True) -> ActionResult:
         """증분을 뺀 원래 조작 결과로 되돌린다 — 같은 가림·IPI·크기 맞춤 순서를 원본에서 다시(DOM 재판독 없음), 이미 실은 창
-        보고는 옮겨 싣는다. 성공 결과면 reobserve_required=true."""
+        보고는 옮겨 싣는다. 성공 결과면 reobserve_required=true(reobserve=False — 제출·이동 양성 — 면 원래 값 그대로)."""
         from security import secret_registry
         from security.injection_signal import attach_injection_signal
         from security.public_url import content_masked, content_view, content_withheld
 
         window = result.data.get("window") if isinstance(result.data, dict) else None
-        if result.success:
+        if result.success and reobserve:
             result.reobserve_required = True
         for _ in range(self._MASK_ATTEMPTS):
             version = secret_registry.version()
@@ -964,7 +1094,7 @@ class ToolsMixin:
             self._wait_calls.discard(task)
 
     async def _call_tool(self, name: str, arguments: Dict[str, Any],
-                         capture: Dict[str, Any]) -> ActionResult:
+                         capture: Dict[str, Any], delta_on: bool = False) -> ActionResult:
         """MCP 툴 호출을 디스패처로 라우팅한다.
 
         실패는 예외가 아니라 `ActionResult`로 반환해 클라이언트가
@@ -1012,8 +1142,9 @@ class ToolsMixin:
             refused = self._public_id_refusal(action, params)
             if refused is not None:
                 return refused
-            # WS-104: 증분 — 관찰이면 감시 시작(수집 전), 대상 조작이면 기준 소비·조작 전 확인. 꺼짐이면 None.
-            delta_pre = self._delta_before(action, params) if self.observe_delta else None
+            if delta_on:
+                # WS-104 v4: 켜짐 전용 처리기(입구에서 고른 값) — 아래 기존 manual → HITL → 실행 순서를 그대로 따른다.
+                return await self._delta_gated(name, arguments, action, params, approval_id)
             # WS-64: 직접 조작할 사이트 — 사람 조작 거부·입력 검증 뒤, HITL 앞(승인 증표를 소비하지 않고 elicitation 을
             # 띄우지 않는다). 레시피 재생·작업 공간·attach 도 모두 이 경로를 지난다.
             manual = await self._manual_site_gate(action, params)
@@ -1035,15 +1166,9 @@ class ToolsMixin:
                 if blocked is not None:
                     await self._drop_approval_pin()
                     return blocked
-                if delta_pre is None:
-                    return await self._run_gated_action(name, arguments, action, params)
-                approved = self._used_approval is not None or self._approval_via is not None
-                result = await self._run_gated_action(name, arguments, action, params)
+                return await self._run_gated_action(name, arguments, action, params)
             finally:
                 self._gate_fence_end()
-            # WS-104: 실행·fence 종료 뒤, 같은 직렬 구간에서 격리 후보를 최대 한 번 만든다(발행은 반환 직전 동기 확정).
-            await self._delta_prepare(delta_pre, action, result, approved)
-            return result
 
     async def _undeclared_refusal(self, name: str, arguments: Dict[str, Any],
                                   capture: Dict[str, Any]) -> Optional[ActionResult]:
