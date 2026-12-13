@@ -69,22 +69,27 @@ Claude Desktop 설정에서 방식을 고르려면 `args` 에 붙입니다(Claud
 
 ## 증분 관찰 (`serve --observe-delta`, WS-104 #313)
 
-기본 **꺼짐**입니다. 꺼져 있으면 응답·도구 스키마·관찰 횟수가 이전과 같습니다(최종 wire 바이트 비교 시험 `tests/interface/test_ws104_off_base.py`). 켜면 조작 응답에 직전 관찰과 비교한 **증분**을 `data.observation_delta`(계약 밖 data 키)로 싣습니다. 펼치기·체크·입력 뒤 바뀐 요소를 보려고 `observe_page` 를 다시 부르지 않아도 됩니다. 봇에서 켤지는 실제 사용을 측정한 뒤 별도로 정합니다.
+기본 **꺼짐**입니다. 꺼져 있으면 응답·도구 스키마·관찰 횟수가 이전과 같습니다(최종 wire 바이트 비교 시험 `tests/interface/test_ws104_off_base.py`). 켜면 조작 응답에 직전 관찰과 비교한 **증분**을 `data.observation_delta`(계약 밖 data 키)로 싣습니다. 펼치기·체크·선택 뒤 바뀐 요소를 보려고 `observe_page` 를 다시 부르지 않아도 됩니다. 봇에서 켤지는 실제 사용을 측정한 뒤 별도로 정합니다.
 
-**대상** — 직전에 유효한 공개 관찰(외부 `observe_page` 응답 또는 앞 조작이 채택한 증분)이 있는 **최상위 문서**에서, 그 바로 다음 호출로 외부 단건 성공한 조작만입니다.
+**대상** — 직전에 유효한 공개 관찰(외부 `observe_page` 응답 또는 앞 조작이 채택한 증분)이 있는 **최상위 문서**에서, 그 바로 다음 호출로 외부 단건 성공한 아래 세 조작만입니다(WS-104 재계획 v4).
 
-- `click`(element_id·selector), `check_box`, `select_option`
-- 민감하지 않은 `type_text`(Enter·줄바꿈 없는 입력)
-- 제출이 아닌 `press_key`(정규화 뒤 Enter·NumpadEnter 가 든 키 조합은 제외)
+- `click`(공개 `element_id` — selector·좌표 제외), `check_box`, `select_option`
 
-좌표 `click`·Enter 계열·민감 칸 입력·자가 치유·승인으로 연 호출·실패·거부, `browser_batch`·레시피 재생 안쪽 단계, 프레임 안(`switch_frame` 뒤)은 대상이 아닙니다. 이때 응답은 증분 없이 이전과 같습니다. 판정에는 원래 인자가 아니라 실행 중에 확정된 값(가림 여부·정규화한 키)을 씁니다. 관문(HITL)·사후조건·레시피 기록은 바뀌지 않습니다.
+그리고 이 호출의 판정값이 모두 **확정 음성**이어야 합니다. 하나라도 양성이거나 확인하지 못했으면 증분 후보를 만들지 않고 응답은 이전과 같습니다.
+
+- 승인 경로 없음: 최초 관문 판정과 실행 직전 재판정·승인 뒤 재검사가 모두 HIGH 가 아닌 허용이어야 합니다(`--pre-approve` 로 허용된 고위험 포함 제외). 승인 증표·저장 정책·elicitation 으로 연 호출도 제외합니다. 직접 조작 사이트(`--manual-site`)는 원래대로 거부됩니다.
+- 제출 없음: 실제로 누른 노드와 연결 control(라벨의 control, 라벨·버튼 안쪽이면 그 라벨·버튼)이 폼에 속한 submit·type 생략 button·image 가 아니어야 하고, 입력 전부터 응답 확정까지 그 페이지에서 `submit` 이벤트(취소된 제출·`requestSubmit` 포함)와 문서 이동 요청(`form.submit()`·링크·리다이렉트)이 없어야 합니다. 열린 shadow root 안의 대상은 그 안의 제출을 볼 수 없어 제외합니다. 감시를 붙이지 못한 프레임(다른 출처 iframe 등)이 있어도 제외합니다.
+- 민감 아님: 누른 노드·연결 control 과 조작 뒤 포커스가 비밀번호·비밀/카드 자동완성 칸이 아니어야 합니다.
+- 자가 치유하지 않았고, 팝업을 열지 않았습니다.
+
+`type_text`·`press_key`·selector·좌표 `click`, `browser_batch`·레시피 재생 안쪽 단계, 프레임 안(`switch_frame` 뒤), 실패·거부는 대상이 아닙니다. 판정에는 원래 인자가 아니라 이 호출에서 실제로 정해진 값(관문 판정 결과·소비한 승인·실행한 노드·관측한 이벤트)을 씁니다. 관문(HITL)·사후조건·레시피 기록은 바뀌지 않습니다. 꺼져 있으면 이 판정 기록·감시·판독은 하나도 실행되지 않습니다(`tests/interface/test_ws104_v4_targets.py` 의 호출 수 시험).
 
 **응답 형태**
 
 ```json
 "observation_delta": {
   "added":   [{"element_id": "@e57", "role": "button", "name": "Slot11", "bbox": {...}, "interactable": true, "score": 8.6}],
-  "changed": [{"element_id": "@e12", "role": "textbox", "name": "Query", "value": "hello", "bbox": {...}, "interactable": true, "score": 7.1}],
+  "changed": [{"element_id": "@e12", "role": "button", "name": "Day03", "bbox": {...}, "interactable": false, "score": 7.1}],
   "removed": ["@e19"],
   "retained_ids": ["@e10", "@e11", "@e12"]
 }
@@ -106,7 +111,7 @@ Claude Desktop 설정에서 방식을 고르려면 `args` 에 붙입니다(Claud
 
 기준이 없으면(서버 재시작 직후, 관찰 없이 바로 조작, 기준 뒤 다른 호출이 먼저 dispatch 함) 증분도 재관찰 표시도 없이 이전과 같은 응답입니다. 기준은 작업 공간마다 따로 둡니다.
 
-**비용** — 대상 조작마다 같은 옵션의 관찰 본문을 한 번 더 돕니다(엔진·디스패처 핀까지 격리한 사본에서, 직렬 구간 안). 측정값은 개발 보고서(`.hermes/state/ws104/report-dev.md`)에 있습니다.
+**비용** — 대상 조작마다 실행 노드 성격 판독과 제출 감시 확인(관문 앞·실행 뒤)을 하고, 자격이 확정 음성이면 같은 옵션의 관찰 본문을 한 번 더 돕니다(엔진·디스패처 핀까지 격리한 사본에서, 직렬 구간 안). 측정값은 개발 보고서(`.hermes/state/ws104/report-dev-r1.md`)에 있습니다.
 
 ## 고위험 액션 허용 (`serve --pre-approve`, `--mode`)
 

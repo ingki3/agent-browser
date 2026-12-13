@@ -11,6 +11,9 @@
   모르는 역할·JS 선절단 경계(이름 120·값 200 UTF-16 단위)의 글자. 크기(증분 > 4,000자·봉투 > 설정 상한)는 서버가 최종
   직렬화 뒤에 `fits` 로 판정한다. 부분 발행(`truncated`)은 없다.
 * `unchanged: true` 는 공개 요소 투영이 같다는 뜻일 뿐 — 효과가 없었다는 판정이 아니다.
+* v4(재계획 v4·v4 확정): 대상은 실제 id 경로의 click·check_box·select_option. 호출별 판정값(`Verdict` — 게이트 판정마다의
+  HIGH 허용, 실제 승인 사용, 실행 노드·연결 control 의 제출/민감 성격, 입력 전~공개 확정 사이 submit 이벤트·이동 요청)이 모두
+  확정 음성일 때만 후보를 만든다. 감시(`SubmitWatch`·`DocWatch.navs`)와 판정 기록(`HitlTap`)은 켜진 서버에서만 만든다.
 """
 
 from __future__ import annotations
