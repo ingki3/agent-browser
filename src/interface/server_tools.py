@@ -391,6 +391,8 @@ class ToolsMixin:
             # WS-105: 실패할 수 있는 정리(이동 범위 닫기)를 마친 **뒤** 동기 구간에서 발행 — 이 뒤로 await 가 없다.
             await navigation_scope.aclose()
             if delta is not None:
+                # WS-104 R4: 직전 재확인 — 이것이 마지막 await 이고, 아래 동기 확정까지 다른 await 가 없다.
+                await self._delta_recheck(delta)
                 # WS-104: publish_if_current — 최종 직렬화 크기·세대·문서·판정 감시가 맞을 때만 확정, 아니면 증분 없는 원본으로.
                 result = self._delta_publish(delta, result, original, action, max_chars, scan_chars, layers, withheld)
             if delta_on:
@@ -853,6 +855,16 @@ class ToolsMixin:
                 result.reobserve_required = True
             return None
         return got
+
+    async def _delta_recheck(self, cand: Any) -> None:
+        """R4 직전 재확인(ON·후보가 있을 때만, 동기 확정 바로 앞): 후보 관찰 뒤 꼬리(관찰 안내·robots·차단 안내·가림·크기 맞춤·이동
+        범위 닫기) 동안의 변화를 한 번 더 회수한다 — 열린 root 재열거(새 root = 감시 밖 제출 가능)·닫힌 root pierce 확인·구조 감시
+        회수(SubmitWatch.scan + structure). dirty·회수 실패면 판정 기록의 범위를 잃어(clean() False) 확정이 후보를 버린다. 판정 구간은
+        입력 직전 ~ 후보 관찰 완료이고, 이 재확인은 그 뒤의 틈을 줄일 뿐 없애지 못한다(재확인 뒤 ~ 확정 사이 페이지 자체 동작)."""
+        try:
+            await cand.verdict.rescan(final=True)
+        except Exception:  # noqa: BLE001 - 회수 실패 = 판정 불명(후보 버림, 조작 결과는 그대로)
+            cand.verdict.scoped = False
 
     def _delta_publish(self, cand: Any, result: ActionResult, original: Any, action: Any, max_chars: int,
                        scan_chars: int, layers: Any, withheld: bool) -> ActionResult:
