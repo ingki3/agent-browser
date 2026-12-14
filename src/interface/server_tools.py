@@ -731,8 +731,10 @@ class ToolsMixin:
                 subs.pop(key, None)
             sub = subs[id(page)] = SubmitWatch(page)
         verdict.submit = sub
-        if await sub.ensure(watch.count):
+        # R2: 문서(window) + 모든 열린 shadow root(중첩 포함)에 감시를 두고, 닫힌 root·열거 실패가 없을 때만 범위 확정
+        if await sub.ensure(watch.count) and await sub.scan() is not None:
             verdict.submit_mark = sub.count
+            verdict.scoped = True
         verdict.nature, verdict.node = await self._delta_nature(handle)
         return verdict
 
@@ -758,7 +760,8 @@ class ToolsMixin:
 
     async def _delta_qualified(self, verdict: Any, action: Any, params: Dict[str, Any], result: ActionResult) -> bool:
         """실행 뒤 자격: 성공·치유 아님·팝업 아님, 승인 경로 확정 음성, 실행 노드 성격(제출·민감·shadow 안) 확정 음성이고 실제 실행 노드와
-        같은 노드, 입력 전부터 지금까지 submit 이벤트·문서 이동 요청 0, 조작 뒤 포커스가 가림 대상 아님. 하나라도 불명이면 False."""
+        같은 노드, 입력 전부터 지금까지 submit 이벤트·문서 이동 요청 0(감시 범위: 문서 + 모든 열린 shadow root — 새 root·닫힌 root
+        없음), 조작 뒤 포커스가 가림 대상 아님. 하나라도 불명이면 False."""
         if not result.success or result.healed or result.popup_tab_id:
             return False
         signals = result.data.get("signals") if isinstance(result.data, dict) else None
@@ -776,7 +779,8 @@ class ToolsMixin:
                 return False
         if await verdict.submit.focus_sensitive() is not False:
             return False
-        return verdict.clean()
+        # R2: 입력 뒤 감시 범위 다시 대조(조작 중 새로 붙은 root·닫힌 root면 증명 불가)
+        return await verdict.rescan() and verdict.clean()
 
     async def _delta_prepare(self, pre: Optional[tuple], verdict: Any, action: Any, params: Dict[str, Any],
                              result: ActionResult) -> None:
@@ -798,8 +802,10 @@ class ToolsMixin:
         except Exception:  # noqa: BLE001 - 후보 실패는 증분 생략(조작 결과는 그대로)
             logger.debug("증분 후보 관찰 실패", exc_info=True)
             return
-        if table.seq != seq or not self._delta_same_doc(base) or not observed.success or not verdict.clean():
+        if table.seq != seq or not self._delta_same_doc(base) or not observed.success:
             return
+        if not await verdict.rescan() or not verdict.clean():
+            return  # R2: 공개 확정 전 마지막 대조 — 범위를 잃었으면 판정 기록이 깨끗하지 않아 원래 응답 그대로
         view = project(observed.data)
         delta, _why = compute_delta(base.view, view)
         if delta is None:

@@ -14,6 +14,9 @@
 * v4(재계획 v4·v4 확정): 대상은 실제 id 경로의 click·check_box·select_option. 호출별 판정값(`Verdict` — 게이트 판정마다의
   HIGH 허용, 실제 승인 사용, 실행 노드·연결 control 의 제출/민감 성격, 입력 전~공개 확정 사이 submit 이벤트·이동 요청)이 모두
   확정 음성일 때만 후보를 만든다. 감시(`SubmitWatch`·`DocWatch.navs`)와 판정 기록(`HitlTap`)은 켜진 서버에서만 만든다.
+* R2 결정: submit 감시 범위는 모든 프레임의 문서(window 캡처)와 모든 열린 shadow root(중첩 포함, 입력 직전 열거 — `SubmitWatch.scan`).
+  닫힌 shadow root·감시를 붙이지 못한 프레임·열거 실패, 그리고 입력 뒤 다시 대조(`Verdict.rescan`)에서 새로 붙은 열린 root·닫힌
+  root 가 보이면 제출 없음을 증명할 수 없다 — 후보 없이 원래 응답 그대로(조작은 거부하지 않는다).
 """
 
 from __future__ import annotations
@@ -333,6 +336,45 @@ _SUBMIT_JS = """(() => {
   return 1;
 })()"""
 
+#: R2: 열린 shadow root 안의 submit 은 composed 가 아니라 window 까지 오지 않는다 — 이 프레임 문서의 모든 열린 root(중첩 포함)를
+#: 열거해 아직 감시하지 않은 root 에 캡처 리스너를 붙이고, 새로 붙인 수를 돌려준다(-1 = 설치 전·바인딩 없음).
+_SCOPE_JS = """(() => {
+  const B = globalThis[__BINDING__];
+  if (typeof B !== 'function' || !window.__abDeltaSubmitWatch) return -1;
+  const seen = window.__abDeltaRoots || (window.__abDeltaRoots = new WeakSet());
+  let added = 0;
+  const walk = (root) => {
+    const all = root.querySelectorAll('*');
+    for (let i = 0; i < all.length; i++) {
+      const r = all[i].shadowRoot;
+      if (!r) continue;
+      if (!seen.has(r)) {
+        seen.add(r);
+        r.addEventListener('submit', () => { try { B('s'); } catch (e) {} }, true);
+        added++;
+      }
+      walk(r);
+    }
+  };
+  walk(document);
+  return added;
+})()"""
+
+
+def _has_closed_root(node: Dict[str, Any]) -> bool:
+    """DOM.getDocument(pierce) 트리에 닫힌 shadow root 가 있는가(같은 프로세스 프레임 문서 포함)."""
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        for root in cur.get("shadowRoots") or ():
+            if root.get("shadowRootType") == "closed":
+                return True
+            stack.append(root)
+        stack.extend(cur.get("children") or ())
+        if cur.get("contentDocument"):
+            stack.append(cur["contentDocument"])
+    return False
+
 
 def _frame_ids(tree: Dict[str, Any]) -> List[str]:
     out: List[str] = []
@@ -350,7 +392,8 @@ class SubmitWatch:
     """페이지 하나의 submit 이벤트 수(count) — 격리 world 리스너가 바인딩으로 알린다(동기 확인 가능, 공개 확정 직전까지).
 
     ensure(doc): 지금 문서의 모든 프레임에 설치(이미 이 문서·같은 프레임 수면 왕복 0). 새 문서·새 프레임에는 새 문서 스크립트로
-    붙는다. 설치하지 못한 프레임(다른 출처 iframe 등)이 있거나 프레임 수가 바뀌면 판정 불명(False)."""
+    붙는다. 설치하지 못한 프레임(다른 출처 iframe 등)이 있거나 프레임 수가 바뀌면 판정 불명(False).
+    scan(): R2 — 설치한 프레임마다 열린 shadow root 를 열거해 감시를 더하고, 닫힌 root 가 있으면 판정 불명(None)."""
 
     WORLD = "agent-browser-delta-submit"
 
@@ -364,6 +407,7 @@ class SubmitWatch:
         self.doc: Optional[int] = None
         self.frames = -1
         self.context_id: Optional[int] = None
+        self.contexts: List[int] = []
 
     def _called(self, event: Any) -> None:
         if isinstance(event, dict) and event.get("name") == self.binding:
@@ -395,20 +439,49 @@ class SubmitWatch:
             ids = _frame_ids((await session.send("Page.getFrameTree")).get("frameTree") or {})
             if not ids or len(ids) != len(self.page.frames):
                 return False
-            main: Optional[int] = None
+            contexts: List[int] = []
             for fid in ids:
-                world = await session.send("Page.createIsolatedWorld", {"frameId": fid, "worldName": self.WORLD})
-                cid = int(world["executionContextId"])
+                cid = await self._world(session, fid)
                 out = await session.send("Runtime.evaluate", {"expression": source, "contextId": cid,
                                                               "returnByValue": True})
                 if out.get("exceptionDetails") or (out.get("result") or {}).get("value") != 1:
                     return False
-                if main is None:
-                    main = cid
+                contexts.append(cid)
         except Exception:  # noqa: BLE001 - 설치 실패 = 판정 불명(증분 생략, 조작은 그대로)
             return False
-        self.frames, self.doc, self.context_id = len(ids), doc, main
+        self.frames, self.doc, self.context_id, self.contexts = len(ids), doc, contexts[0], contexts
         return True
+
+    async def _world(self, session: Any, frame_id: str) -> int:
+        """프레임의 격리 world 실행 문맥 id(접근할 수 없는 프레임이면 예외)."""
+        world = await session.send("Page.createIsolatedWorld", {"frameId": frame_id, "worldName": self.WORLD})
+        return int(world["executionContextId"])
+
+    async def scan(self) -> Optional[int]:
+        """R2 제출 감시 범위 대조: 설치한 모든 프레임에서 열린 shadow root(중첩 포함)를 열거해 새 root 에 감시를 붙이고, 새로 붙인
+        root 수를 돌려준다. 닫힌 shadow root 가 있거나(그 안 폼의 제출을 볼 수 없다) 열거·설치가 실패하면 None(판정 불명).
+        실패하면 다음 ensure 가 다시 설치한다."""
+        if self.session is None or self.doc is None or not self.frames_same():
+            return None
+        expr = _SCOPE_JS.replace("__BINDING__", json.dumps(self.binding))
+        added = 0
+        try:
+            for cid in self.contexts:
+                out = await self.session.send("Runtime.evaluate", {"expression": expr, "contextId": cid,
+                                                                   "returnByValue": True})
+                got = (out.get("result") or {}).get("value") if not out.get("exceptionDetails") else None
+                if not isinstance(got, int) or isinstance(got, bool) or got < 0:
+                    self.doc = None
+                    return None
+                added += got
+            tree = await self.session.send("DOM.getDocument", {"depth": -1, "pierce": True})
+            await self.session.send("DOM.disable")  # getDocument 가 켠 DOM 이벤트 추적을 끈다(페이지 변경마다 통지 방지)
+        except Exception:  # noqa: BLE001 - 열거 실패 = 판정 불명
+            self.doc = None
+            return None
+        if _has_closed_root(tree.get("root") or {}):
+            return None
+        return added
 
     async def focus_sensitive(self) -> Optional[bool]:
         """조작 뒤 포커스가 가림 대상인가(최상위 문서 격리 world). 판단 불가면 None."""
@@ -444,6 +517,9 @@ class Verdict:
     node: Optional[Tuple[str, int]] = None
     #: 실제 입력한 노드(click — 게이트 묶음이 대조한 노드). None = 불명
     executed: Optional[Tuple[str, int]] = None
+    #: R2: 제출 감시 범위(문서 + 모든 열린 shadow root, 닫힌 root 없음)를 입력 전에 확정했고, 그 뒤 대조에서 새 root·닫힌 root·
+    #: 열거 실패가 없었다. False 면 제출 없음을 증명할 수 없다 — 후보 없이 원래 응답 그대로.
+    scoped: bool = False
 
     def record(self, decision: Any) -> None:
         risk = getattr(getattr(decision, "risk", None), "value", None)
@@ -453,10 +529,16 @@ class Verdict:
         return self.approved is False and bool(self.decisions) and all(ok and not high for ok, high in self.decisions)
 
     def clean(self) -> bool:
-        """지금까지 submit 이벤트·문서 이동 요청 0, 감시 프레임 그대로(동기 — 공개 확정 때도 부른다)."""
+        """지금까지 submit 이벤트·문서 이동 요청 0, 감시 프레임·범위 그대로(동기 — 공개 확정 때도 부른다)."""
         sub = self.submit
-        return (sub is not None and self.submit_mark is not None and sub.count == self.submit_mark
+        return (self.scoped and sub is not None and self.submit_mark is not None and sub.count == self.submit_mark
                 and sub.frames_same() and self.watch is not None and self.watch.navs == self.navs)
+
+    async def rescan(self) -> bool:
+        """R2: 입력 뒤 다시 대조 — 열거 뒤 새로 붙은 열린 root(그 사이 제출을 볼 수 없었다)·닫힌 root·열거 실패면 범위를 잃는다."""
+        if self.scoped and (self.submit is None or await self.submit.scan() != 0):
+            self.scoped = False
+        return self.scoped
 
 
 class HitlTap:
