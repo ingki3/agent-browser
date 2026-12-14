@@ -101,7 +101,7 @@ uv run python -m harness.self_healing --tasks 60
 uv run pytest tests -q
 ```
 
-10163개가 통과해야 합니다(8개 건너뜀, 6개 예상 실패). Chromium이 필요한 테스트가 포함되어 있습니다.
+10185개가 통과해야 합니다(8개 건너뜀, 6개 예상 실패). Chromium이 필요한 테스트가 포함되어 있습니다.
 
 LLM 연동(`run` 명령)과 실환경 태스크 실행은 [docs/llm-agent.md](docs/llm-agent.md)를 보십시오.
 
@@ -146,7 +146,7 @@ LLM 연동(`run` 명령)과 실환경 태스크 실행은 [docs/llm-agent.md](do
 
 | 옵션 | 기본값 | 내용 |
 | :--- | :--- | :--- |
-| `--observe-delta` | 끔 | element_id 로 성공한 `click`·`check_box`·`select_option`(승인·제출·민감이 아닌 것만) 응답에 직전 관찰 대비 증분(`data.observation_delta`: `added`·`changed`·`removed`·`retained_ids`, 또는 `unchanged: true`)을 싣습니다. 새 id 는 다시 관찰하지 않고 바로 누를 수 있습니다. 주소·문서가 바뀌었거나 변화가 크면 싣지 않고 `reobserve_required=true`. 꺼져 있으면 응답이 이전과 바이트까지 같습니다. 봇 적용은 별도 결정. 상세: [docs/mcp-integration.md](docs/mcp-integration.md#증분-관찰-serve---observe-delta-ws-104-313) |
+| `--observe-delta` | 끔 | element_id 로 성공한 `click`·`check_box`·`select_option`(승인·제출·민감이 아닌 것만) 응답에 직전 관찰 대비 증분(`data.observation_delta`: `added`·`changed`·`removed`·`retained_ids`, 또는 `unchanged: true`)을 싣습니다. 새 id 는 다시 관찰하지 않고 바로 누를 수 있습니다. 주소·문서가 바뀌었거나 변화가 크면 싣지 않고 `reobserve_required=true`. 제출·폼/shadow 구조 변화는 입력 직전부터 후보 관찰 완료까지 판정하며(그 뒤 응답 직전 페이지 자체 동작은 관찰 결과가 낡는 것과 같은 한계), 확정 직전에 한 번 더 확인합니다. 꺼져 있으면 응답이 이전과 바이트까지 같습니다. 봇 적용은 별도 결정. 상세: [docs/mcp-integration.md](docs/mcp-integration.md#증분-관찰-serve---observe-delta-ws-104-313) |
 
 ---
 
