@@ -731,9 +731,11 @@ class ToolsMixin:
                 subs.pop(key, None)
             sub = subs[id(page)] = SubmitWatch(page)
         verdict.submit = sub
-        # R2: 문서(window) + 모든 열린 shadow root(중첩 포함)에 감시를 두고, 닫힌 root·열거 실패가 없을 때만 범위 확정
-        if await sub.ensure(watch.count) and await sub.scan() is not None:
+        # R2: 문서(window) + 모든 열린 shadow root(중첩 포함)에 감시를 두고, 닫힌 root·열거 실패가 없을 때만 범위 확정.
+        # R3: 같은 열거에서 구조 감시(폼·shadow·프레임 구조 변화)를 새 세대로 건다 — 못 걸면 범위 미확정.
+        if await sub.ensure(watch.count) and await sub.scan(arm=True) is not None:
             verdict.submit_mark = sub.count
+            verdict.gen = sub.gen
             verdict.scoped = True
         verdict.nature, verdict.node = await self._delta_nature(handle)
         return verdict
@@ -779,7 +781,7 @@ class ToolsMixin:
                 return False
         if await verdict.submit.focus_sensitive() is not False:
             return False
-        # R2: 입력 뒤 감시 범위 다시 대조(조작 중 새로 붙은 root·닫힌 root면 증명 불가)
+        # R2: 입력 뒤 감시 범위 다시 대조(조작 중 새로 붙은 root·닫힌 root면 증명 불가). R3: 구조 변화도 함께 회수
         return await verdict.rescan() and verdict.clean()
 
     async def _delta_prepare(self, pre: Optional[tuple], verdict: Any, action: Any, params: Dict[str, Any],
@@ -804,8 +806,8 @@ class ToolsMixin:
             return
         if table.seq != seq or not self._delta_same_doc(base) or not observed.success:
             return
-        if not await verdict.rescan() or not verdict.clean():
-            return  # R2: 공개 확정 전 마지막 대조 — 범위를 잃었으면 판정 기록이 깨끗하지 않아 원래 응답 그대로
+        if not await verdict.rescan(final=True) or not verdict.clean():
+            return  # R2·R3: 공개 확정 전 마지막 대조 — 범위를 잃었으면 판정 기록이 깨끗하지 않아 원래 응답 그대로
         view = project(observed.data)
         delta, _why = compute_delta(base.view, view)
         if delta is None:

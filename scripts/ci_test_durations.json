@@ -88,6 +88,7 @@
  "tests/interface/test_ws104_observation_delta.py": 27.7,
  "tests/interface/test_ws104_off_base.py": 5.3,
  "tests/interface/test_ws104_r2_scope.py": 37.4,
+ "tests/interface/test_ws104_r3_structure.py": 34.2,
  "tests/interface/test_ws104_v4_targets.py": 38.7,
  "tests/interface/test_ws29_handoff_hub.py": 0.9,
  "tests/interface/test_ws29_mcp_handoff.py": 7.8,

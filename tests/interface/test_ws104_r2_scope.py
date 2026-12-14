@@ -7,9 +7,10 @@
   모든 짝은 실제 효과(window.hits·Extra 표시)와 후보 수(격리 후보 관찰 진입 수)를 함께 단언한다.
 * 폼 위치와 기대
   - 확정 음성 가능(PROVABLE): 일반 문서, 열린 shadow, 중첩 열린 shadow, 같은 출처 프레임, 다른 출처 프레임(이 Chromium 에서는
-    같은 프로세스라 격리 world 감시가 설치된다 — 탐침으로 확인), 조작 중 기존 열린 root 에 새로 붙은 폼
+    같은 프로세스라 격리 world 감시가 설치된다 — 탐침으로 확인)
     → 무제출이면 후보 1(증분 또는 v3 문맥 생략), 제출이면 후보 0.
-  - 증명 불가(UNPROVABLE): 닫힌 shadow root, 조작 중 새로 붙은 열린 root, 접근할 수 없는 프레임(격리 world 생성 실패 — 별도 짝)
+  - 증명 불가(UNPROVABLE): 닫힌 shadow root, 조작 중 새로 붙은 열린 root, 조작 중 기존 열린 root 에 새로 붙은 폼(R3 구조 변화),
+    접근할 수 없는 프레임(격리 world 생성 실패 — 별도 짝)
     → 제출·무제출 모두 후보 0, 원래 응답 그대로(증분 없음, 조작은 거부하지 않는다).
 """
 
@@ -81,8 +82,9 @@ def _page(where: str, submits: bool) -> str:
 INNER = ("<!doctype html><meta charset=utf-8><form onsubmit=\"event.preventDefault();parent.postMessage('submit','*')\">"
          "</form><script>onmessage=e=>{if(e.data==='go')document.forms[0].requestSubmit()}</script>")
 
-PROVABLE = ("plain", "open", "nested", "frame", "xframe", "lateform")
-UNPROVABLE = ("closed", "late")
+PROVABLE = ("plain", "open", "nested", "frame", "xframe")
+#: R3 결정: 조작 중 폼 추가(lateform — 기존 열린 root 에 새 폼)도 구조 변화라 생략한다(R2 에서는 감시가 보아 증명 가능이었다).
+UNPROVABLE = ("closed", "late", "lateform")
 
 OPS = [
     ("click", {}, "click"),
@@ -174,7 +176,7 @@ async def test_scope_scan_failure_omits_without_refusing(site, monkeypatch):
     """감시 리스너 설치·열거 실패 — 후보 0, 원래 응답(조작은 그대로 성공)."""
     from perception.observation_delta import SubmitWatch
 
-    async def broken(self: Any) -> Any:
+    async def broken(self: Any, arm: bool = False) -> Any:
         return None
 
     monkeypatch.setattr(SubmitWatch, "scan", broken)

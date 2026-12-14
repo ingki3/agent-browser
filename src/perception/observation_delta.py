@@ -17,6 +17,11 @@
 * R2 결정: submit 감시 범위는 모든 프레임의 문서(window 캡처)와 모든 열린 shadow root(중첩 포함, 입력 직전 열거 — `SubmitWatch.scan`).
   닫힌 shadow root·감시를 붙이지 못한 프레임·열거 실패, 그리고 입력 뒤 다시 대조(`Verdict.rescan`)에서 새로 붙은 열린 root·닫힌
   root 가 보이면 제출 없음을 증명할 수 없다 — 후보 없이 원래 응답 그대로(조작은 거부하지 않는다).
+* R3 결정: 제출을 다 찾는 대신 입력 직전부터 공개 확정까지 폼·shadow·프레임 **구조 변화**가 있으면 생략한다(`SubmitWatch.scan(arm)`·
+  `structure`). 격리 world 의 MutationObserver(문서 + 입력 직전 열거한 모든 열린 root)가 일시 추가·제거까지 기록을 본다 — form·
+  form 포함 노드·열린 root 호스트·이름에 '-' 가 있는 요소·iframe/frame/object/embed 추가·제거, form 속성·form 의 action/method/target
+  변경. attachShadow 는 페이지 world 를 바꾸지 않고 결과(root 존재)로 본다: 연결된 요소는 입력 뒤 대조의 열린 root 열거·
+  DOM.getDocument(pierce) 닫힌 root 확인(R2), 제거된 요소는 DOM.describeNode(pierce). 설치·회수 실패도 생략.
 """
 
 from __future__ import annotations
@@ -336,18 +341,41 @@ _SUBMIT_JS = """(() => {
   return 1;
 })()"""
 
+#: R3: 구조 변화 판정(격리 world). 노드 하나(와 그 아래 light 트리)가 2 = 규칙 1 해당(form·iframe·frame·object·embed·이름에
+#: '-' 가 있는 요소·열린 shadowRoot 호스트를 포함), 1 = attachShadow 를 받을 수 있는 요소(닫힌 root 여부는 JS 로 볼 수 없다 —
+#: 제거된 노드면 CDP DOM.describeNode(pierce)로 확인), 0 = 해당 없음(글자·li·button 등).
+_JUDGE_JS = """const CAP = /^(ARTICLE|ASIDE|BLOCKQUOTE|BODY|DIV|FOOTER|H[1-6]|HEADER|MAIN|NAV|P|SECTION|SPAN)$/;
+const BAD = /^(FORM|IFRAME|FRAME|OBJECT|EMBED)$/;
+const judge = (n) => {
+  if (!n || n.nodeType !== 1) return 0;
+  const all = [n].concat(Array.from(n.querySelectorAll('*')));
+  let w = 0;
+  for (let i = 0; i < all.length; i++) {
+    const t = String(all[i].tagName || '').toUpperCase();
+    if (BAD.test(t) || t.indexOf('-') >= 0 || all[i].shadowRoot) return 2;
+    if (CAP.test(t)) w = 1;
+  }
+  return w;
+};"""
+
 #: R2: 열린 shadow root 안의 submit 은 composed 가 아니라 window 까지 오지 않는다 — 이 프레임 문서의 모든 열린 root(중첩 포함)를
 #: 열거해 아직 감시하지 않은 root 에 캡처 리스너를 붙이고, 새로 붙인 수를 돌려준다(-1 = 설치 전·바인딩 없음).
+#: R3: __ARM__ > 0 이면(입력 직전) 같은 동기 실행 안에서 구조 감시를 새로 건다 — 문서와 방금 열거한 모든 열린 root 에
+#: MutationObserver(자식 추가·제거, 하위 전체, form·action·method·target 속성). 기록은 이 world 의 콜백·takeRecords 로만 읽는다
+#: (페이지 world 의 프로토타입·이벤트 흐름은 바꾸지 않는다). 설치 실패면 -2.
 _SCOPE_JS = """(() => {
   const B = globalThis[__BINDING__];
   if (typeof B !== 'function' || !window.__abDeltaSubmitWatch) return -1;
+  const ARM = __ARM__;
   const seen = window.__abDeltaRoots || (window.__abDeltaRoots = new WeakSet());
+  const roots = [];
   let added = 0;
   const walk = (root) => {
     const all = root.querySelectorAll('*');
     for (let i = 0; i < all.length; i++) {
       const r = all[i].shadowRoot;
       if (!r) continue;
+      roots.push(r);
       if (!seen.has(r)) {
         seen.add(r);
         r.addEventListener('submit', () => { try { B('s'); } catch (e) {} }, true);
@@ -357,8 +385,81 @@ _SCOPE_JS = """(() => {
     }
   };
   walk(document);
+  if (ARM > 0) {
+    const old = window.__abDeltaStruct;
+    window.__abDeltaStruct = null;
+    if (old && old.mo) { try { old.mo.disconnect(); } catch (e) {} }
+    """ + _JUDGE_JS + """
+    const OPTS = {childList: true, subtree: true, attributes: true,
+                  attributeFilter: ['form', 'action', 'method', 'target']};
+    const st = {gen: ARM, dirty: false, final: false, told: false, pending: [], resolving: [], mo: null};
+    const tell = () => {
+      if (st.told) return;
+      st.told = true;
+      try { st.mo.disconnect(); } catch (e) {}
+      try { B('d' + ARM); } catch (e) {}
+    };
+    st.take = (recs) => {
+      for (let i = 0; i < recs.length; i++) {
+        const r = recs[i];
+        if (r.type === 'attributes') {
+          if (r.attributeName === 'form' || String(r.target.tagName || '').toUpperCase() === 'FORM') st.dirty = true;
+          continue;
+        }
+        for (let k = 0; k < r.addedNodes.length; k++) if (judge(r.addedNodes[k]) === 2) st.dirty = true;
+        for (let k = 0; k < r.removedNodes.length; k++) {
+          const n = r.removedNodes[k];
+          const j = judge(n);
+          if (j === 2) { st.dirty = true; continue; }
+          if (j !== 1) continue;
+          st.pending.push(n);
+          // 분리된 뒤에도 그 하위에서 다시 떼어내는 호스트를 놓치지 않게 제거된 노드도 감시한다
+          try { st.mo.observe(n, OPTS); } catch (e) { st.dirty = true; }
+        }
+      }
+      if (st.final && st.pending.length) st.dirty = true;
+      if (st.dirty) tell();
+    };
+    try {
+      st.mo = new MutationObserver((recs) => st.take(recs));
+      st.mo.observe(document, OPTS);
+      for (let i = 0; i < roots.length; i++) st.mo.observe(roots[i], OPTS);
+    } catch (e) {
+      return -2;
+    }
+    window.__abDeltaStruct = st;
+  }
   return added;
 })()"""
+
+#: R3: 구조 감시 회수 — 밀린 기록을 지금 처리하고(takeRecords), 확인할 제거 노드를 resolving 으로 옮겨 그 수를 돌려준다.
+#: -1 = 이 세대 감시 없음(회수 불가), -2 = 구조 변화(dirty). __FINAL__ 이면 이후의 확인 대상 제거도 곧바로 dirty 로 알린다.
+_STRUCT_JS = """(() => {
+  const st = window.__abDeltaStruct;
+  if (!st || st.gen !== __GEN__ || !st.mo || typeof st.take !== 'function') return -1;
+  if (!st.told) st.take(st.mo.takeRecords());
+  if (st.dirty) return -2;
+  st.resolving = st.pending.splice(0);
+  if (__FINAL__) st.final = true;
+  return st.resolving.length;
+})()"""
+
+
+#: R3: _SCOPE_JS 가 구조 감시를 걸지 못했을 때의 값
+_ARM_FAILED = -2
+
+
+def _has_any_root(node: Dict[str, Any]) -> bool:
+    """DOM.describeNode(pierce) 트리에 shadow root(열림·닫힘)가 하나라도 있는가."""
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if cur.get("shadowRoots"):
+            return True
+        stack.extend(cur.get("children") or ())
+        if cur.get("contentDocument"):
+            stack.append(cur["contentDocument"])
+    return False
 
 
 def _has_closed_root(node: Dict[str, Any]) -> bool:
@@ -408,9 +509,16 @@ class SubmitWatch:
         self.frames = -1
         self.context_id: Optional[int] = None
         self.contexts: List[int] = []
+        #: R3: 구조 감시 세대(입력 직전 scan(arm=True) 마다 +1)와 격리 world 가 구조 변화를 알린 세대들
+        self.gen = 0
+        self.dirty: set = set()
 
     def _called(self, event: Any) -> None:
         if isinstance(event, dict) and event.get("name") == self.binding:
+            payload = event.get("payload")
+            if isinstance(payload, str) and payload[:1] == "d" and payload[1:].isdigit():
+                self.dirty.add(int(payload[1:]))  # R3 구조 변화 알림(그 세대의 감시 구간)
+                return
             self.count += 1
 
     def _source(self) -> str:
@@ -457,19 +565,25 @@ class SubmitWatch:
         world = await session.send("Page.createIsolatedWorld", {"frameId": frame_id, "worldName": self.WORLD})
         return int(world["executionContextId"])
 
-    async def scan(self) -> Optional[int]:
+    async def scan(self, arm: bool = False) -> Optional[int]:
         """R2 제출 감시 범위 대조: 설치한 모든 프레임에서 열린 shadow root(중첩 포함)를 열거해 새 root 에 감시를 붙이고, 새로 붙인
         root 수를 돌려준다. 닫힌 shadow root 가 있거나(그 안 폼의 제출을 볼 수 없다) 열거·설치가 실패하면 None(판정 불명).
-        실패하면 다음 ensure 가 다시 설치한다."""
+        실패하면 다음 ensure 가 다시 설치한다.
+        R3: arm 이면(입력 직전) 새 세대(self.gen)로 구조 감시를 같은 열거와 함께 건다 — 한 프레임이라도 못 걸면 None."""
         if self.session is None or self.doc is None or not self.frames_same():
             return None
-        expr = _SCOPE_JS.replace("__BINDING__", json.dumps(self.binding))
+        if arm:
+            self.gen += 1
+        expr = (_SCOPE_JS.replace("__BINDING__", json.dumps(self.binding))
+                .replace("__ARM__", str(self.gen if arm else 0)))
         added = 0
         try:
             for cid in self.contexts:
                 out = await self.session.send("Runtime.evaluate", {"expression": expr, "contextId": cid,
                                                                    "returnByValue": True})
                 got = (out.get("result") or {}).get("value") if not out.get("exceptionDetails") else None
+                if got == _ARM_FAILED:
+                    return None  # R3 구조 감시 설치 실패 = 판정 불명
                 if not isinstance(got, int) or isinstance(got, bool) or got < 0:
                     self.doc = None
                     return None
@@ -482,6 +596,56 @@ class SubmitWatch:
         if _has_closed_root(tree.get("root") or {}):
             return None
         return added
+
+    async def structure(self, gen: int, final: bool = False) -> Optional[bool]:
+        """R3 구조 감시 회수: True = 이 세대(gen) 감시 구간에 폼·shadow·프레임 구조 변화 없음(확정 음성), False = 변화(dirty),
+        None = 회수 불가(감시 없음·프레임 바뀜·평가 실패). 제거된 노드 중 attachShadow 를 받을 수 있는 것은 DOM.describeNode(pierce)로
+        닫힌 root 까지 확인한다. final 이면 이 뒤의 확인 대상 제거는 격리 world 가 곧바로 dirty 로 알린다(공개 확정까지 동기 확인)."""
+        if self.session is None or self.doc is None or not self.frames_same():
+            return None
+        if gen in self.dirty:
+            return False
+        expr = _STRUCT_JS.replace("__GEN__", str(int(gen))).replace("__FINAL__", "true" if final else "false")
+        try:
+            for cid in self.contexts:
+                out = await self.session.send("Runtime.evaluate", {"expression": expr, "contextId": cid,
+                                                                   "returnByValue": True})
+                got = (out.get("result") or {}).get("value") if not out.get("exceptionDetails") else None
+                if not isinstance(got, int) or isinstance(got, bool) or got == -1:
+                    return None
+                if got == -2:
+                    return False
+                if got > 0 and await self._removed_roots(cid):
+                    return False
+        except Exception:  # noqa: BLE001 - 회수 실패 = 판정 불명
+            return None
+        return gen not in self.dirty
+
+    async def _removed_roots(self, cid: int) -> bool:
+        """이 프레임 격리 world 가 잡아 둔 제거 노드(resolving) 중 하나라도 shadow root(닫힌 것 포함)를 가졌는가."""
+        group = "agent-browser-delta-struct"
+        try:
+            out = await self.session.send("Runtime.evaluate", {"expression": "window.__abDeltaStruct.resolving",
+                                                               "contextId": cid, "objectGroup": group})
+            oid = (out.get("result") or {}).get("objectId")
+            if out.get("exceptionDetails") or not oid:
+                raise RuntimeError("resolving unreadable")
+            props = await self.session.send("Runtime.getProperties", {"objectId": oid, "ownProperties": True})
+            for prop in props.get("result") or ():
+                if not str(prop.get("name", "")).isdigit():
+                    continue
+                node_id = (prop.get("value") or {}).get("objectId")
+                if not node_id:
+                    raise RuntimeError("node unreadable")
+                got = await self.session.send("DOM.describeNode", {"objectId": node_id, "depth": -1, "pierce": True})
+                if _has_any_root(got.get("node") or {}):
+                    return True
+        finally:
+            try:
+                await self.session.send("Runtime.releaseObjectGroup", {"objectGroup": group})
+            except Exception:  # noqa: BLE001
+                pass
+        return False
 
     async def focus_sensitive(self) -> Optional[bool]:
         """조작 뒤 포커스가 가림 대상인가(최상위 문서 격리 world). 판단 불가면 None."""
@@ -520,6 +684,8 @@ class Verdict:
     #: R2: 제출 감시 범위(문서 + 모든 열린 shadow root, 닫힌 root 없음)를 입력 전에 확정했고, 그 뒤 대조에서 새 root·닫힌 root·
     #: 열거 실패가 없었다. False 면 제출 없음을 증명할 수 없다 — 후보 없이 원래 응답 그대로.
     scoped: bool = False
+    #: R3: 이 호출의 구조 감시 세대(입력 직전에 건 것). 0 = 없음
+    gen: int = 0
 
     def record(self, decision: Any) -> None:
         risk = getattr(getattr(decision, "risk", None), "value", None)
@@ -532,11 +698,14 @@ class Verdict:
         """지금까지 submit 이벤트·문서 이동 요청 0, 감시 프레임·범위 그대로(동기 — 공개 확정 때도 부른다)."""
         sub = self.submit
         return (self.scoped and sub is not None and self.submit_mark is not None and sub.count == self.submit_mark
-                and sub.frames_same() and self.watch is not None and self.watch.navs == self.navs)
+                and sub.frames_same() and self.watch is not None and self.watch.navs == self.navs
+                and self.gen > 0 and self.gen not in sub.dirty)
 
-    async def rescan(self) -> bool:
-        """R2: 입력 뒤 다시 대조 — 열거 뒤 새로 붙은 열린 root(그 사이 제출을 볼 수 없었다)·닫힌 root·열거 실패면 범위를 잃는다."""
-        if self.scoped and (self.submit is None or await self.submit.scan() != 0):
+    async def rescan(self, final: bool = False) -> bool:
+        """R2: 입력 뒤 다시 대조 — 열거 뒤 새로 붙은 열린 root(그 사이 제출을 볼 수 없었다)·닫힌 root·열거 실패면 범위를 잃는다.
+        R3: 그리고 입력 직전부터의 구조 감시가 확정 음성이어야 한다(구조 변화·회수 불가면 범위를 잃는다)."""
+        if self.scoped and (self.submit is None or await self.submit.scan() != 0
+                            or await self.submit.structure(self.gen, final) is not True):
             self.scoped = False
         return self.scoped
 

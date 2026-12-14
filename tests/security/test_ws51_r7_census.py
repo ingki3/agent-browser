@@ -171,6 +171,7 @@ KEYS = {
     "urlPattern": (NOT_OUT, "CDP Fetch.enable 인자"),
     "worldName": (NOT_OUT, "CDP Page.createIsolatedWorld 인자(WS-67 게이트 격리 world 이름)"),
     "executionContextName": (NOT_OUT, "CDP Runtime.addBinding 인자(WS-104 v4 submit 감시 격리 world 이름)"),
+    "objectGroup": (NOT_OUT, "CDP Runtime.evaluate·releaseObjectGroup 인자(WS-104 R3 구조 감시 제거 노드 확인용 객체 묶음 이름)"),
     "password": (NOT_OUT, "security/credentials.placeholders — 호출처 없음(모델 지시문용 자리표시자 이름)"),
     "username": (NOT_OUT, "security/credentials.placeholders — 호출처 없음(모델 지시문용 자리표시자 이름)"),
     "nav": (NOT_OUT, "recipes/recorder.py 레시피 파일 expect.nav(응답에는 단계 수만)"),
