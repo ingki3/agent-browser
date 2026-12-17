@@ -74,6 +74,7 @@ def _common_js() -> str:
 _HC_JS = r"""
   const HC_XHTML = 'http://www.w3.org/1999/xhtml';
   const HC_PINS = '__agentBrowserHiddenControlPins';
+  const HC_SLOTS = 8;  // WS-105: 남기는 최근 후보 슬롯 수(활성 공개 관찰 슬롯 keep 은 따로 늘 남긴다)
   const HC_BAD = 'a[href],button,input,select,textarea,summary,iframe,object,embed,[contenteditable=""],' +
     '[contenteditable=true],[role=link],[role=button],[role=checkbox],[role=switch],[role=radio],[role=menuitem],' +
     '[role=tab],[role=option],[role=row],[onclick]';
@@ -115,7 +116,7 @@ _HC_JS = r"""
 #: R1 B1: 짝(라벨·input) 노드를 이 **격리 world** 의 전역에 고정한다({n: nonce, p: [[label, input], ...]}) — 페이지 world 는
 #: 이 전역에 닿지 못하고(위조 불가) 노드 동일성(===)은 id·css 경로와 무관하다. 문서가 바뀌거나 world 가 새로 만들어지면
 #: 핀이 사라져 대조 불가(=누르지 않음)가 된다.
-_SCAN_FN = r"""(obs, lim, nonce) => {
+_SCAN_FN = r"""(obs, lim, nonce, keep) => {
   __COMMON__
   const nodes = obs.map((o) => { try { return document.querySelector(o.css); } catch (e) { return null; } });
   const links = [];
@@ -164,7 +165,13 @@ _SCAN_FN = r"""(obs, lim, nonce) => {
     e.ln = name.slice(0, 200);
     out.push(e);
   }
-  globalThis[HC_PINS] = {n: nonce, p: pins};
+  // WS-105: 후보(관찰)마다 자기 슬롯 — 다른 관찰의 스캔이 공개 관찰의 핀을 지우지 않는다. keep(활성 핀 nonce) 밖 슬롯만 정리.
+  const S0 = globalThis[HC_PINS];
+  const S = (S0 && S0.s && typeof S0.s === 'object') ? S0.s : Object.create(null);
+  const ks = Object.keys(S), recent = ks.slice(-HC_SLOTS + 1);
+  for (const k of ks) if (!((Array.isArray(keep) && keep.includes(k)) || recent.includes(k))) delete S[k];
+  S[nonce] = pins;
+  globalThis[HC_PINS] = {s: S};
   return {entries: out, total: pairs.length};
 }"""
 
@@ -176,7 +183,9 @@ STATE_FN = r"""(el, a) => {
   __COMMON__
   if (a && a.pin) {
     const P = globalThis[HC_PINS];
-    const q = P && P.n === a.pin[0] && Array.isArray(P.p) ? P.p[a.pin[1]] : null;
+    const slot = P && P.s && typeof a.pin[0] === 'string' && Object.prototype.hasOwnProperty.call(P.s, a.pin[0])
+      ? P.s[a.pin[0]] : null;
+    const q = Array.isArray(slot) ? slot[a.pin[1]] : null;
     if (!q || q[0] !== el || !el || el.control !== q[1]) return {verdict: 'moved'};
   }
   if (!el || el.nodeType !== 1 || el.localName !== 'label' || el.namespaceURI !== HC_XHTML) return {verdict: 'none'};
@@ -202,9 +211,10 @@ def fn(name: str) -> str:
     return name.replace("__COMMON__", common_js())
 
 
-def scan_expr(targets: List[Dict[str, Any]], nonce: str) -> str:
+def scan_expr(targets: List[Dict[str, Any]], nonce: str, keep: Sequence[str] = ()) -> str:
+    """keep(WS-105): 지우지 않을 다른 슬롯 nonce(활성 공개 관찰의 핀)."""
     return (f"({fn(_SCAN_FN)})({json.dumps(targets, ensure_ascii=False)}, {HC_MAX_ENTRIES}, "
-            f"{json.dumps(nonce)})")
+            f"{json.dumps(nonce)}, {json.dumps([k for k in keep if isinstance(k, str)])})")
 
 
 def scan_targets(engine: Any, elements: Sequence[Any]) -> Tuple[List[Dict[str, Any]], List[Any]]:
@@ -342,7 +352,9 @@ def apply_block(data: Dict[str, Any], raw: Any, handles: Sequence[Any], engine: 
             new = None
         else:
             add = p["add"]
-            element_id = f"@e{next_n + len(added)}"
+            source = getattr(engine, "id_source", None)
+            # WS-105: 서버 경로는 공개 번호 공급원에서(다른 관찰·작업 공간 번호와 겹치지 않게), 아니면 기존 규칙.
+            element_id = source.fresh() if source is not None else f"@e{next_n + len(added)}"
             box = _bbox(add["bbox"]) or {"x": 0, "y": 0, "width": 0, "height": 0}
             new = (ObservedElement(element_id=element_id, role=add["role"], name=add["name"], value=None,
                                    bbox=BBox(**box), interactable=not bool(add.get("disabled")), is_shadow=False,

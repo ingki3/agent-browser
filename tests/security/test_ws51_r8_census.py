@@ -89,6 +89,8 @@ ATTRS = {
     ("tab_id", "active_tab_id"): (ID, "tab-N"),
     ("approval_id", "approval_id"): (ID, "ap_…"),
     ("element_id", "element_id"): (ID, "@eN·@sN"),
+    ("element_id", "fresh()"): (ID, "perception/hidden_controls.py 짝 라벨 추가 요소 — WS-105 공개 번호 공급원 @eN"),
+    ("seq", "seq"): (NOT_OUT, "interface/server_tools.py WS-105 발행 자리(ContextVar dict) dispatch 순번 — 응답 아님"),
     ("id", "element_id"): (ID, "perception/repeated.py data.repeated.groups[].members[].id — @eN(WS-62)"),
     ("row_element_id", "element_id"): (ID, "perception/hidden_controls.py data.hidden_controls[].row_element_id — @eN(WS-81)"),
     ("server_id", "server_id"): (ID, "{pid}-{hex6}"),

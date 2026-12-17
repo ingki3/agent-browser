@@ -41,6 +41,9 @@ CANDIDATES = {
     # --- 도구 식별자(등록 제외 + 제어 면제)
     ("browser/core.py", "f'tab-{self._tab_counter}'"): (EXEMPT, "tab_id", lambda: f"tab-{secrets.randbelow(999)}"),
     ("perception/engine.py", "f'@e{idx}'"): (EXEMPT, "element_id", lambda: f"@e{10 + secrets.randbelow(9990)}"),
+    # WS-105: 서버 경로 공개 번호(서버 전체 비중복 @eN — 엔진 @eN 과 같은 모양·같은 면제)
+    ("perception/public_ids.py", "f'{PUBLIC_PREFIX}{self.allocator.next()}'"): (EXEMPT, "element_id",
+                                                                              lambda: f"@e{10 + secrets.randbelow(9990)}"),
     ("perception/hidden_controls.py", "f'@e{next_n + len(added)}'"): (EXEMPT + " (WS-81 짝 라벨 추가 요소 — 엔진 @eN 이어 붙이기)",
                                                                      "element_id",
                                                                      lambda: f"@e{10 + secrets.randbelow(9990)}"),

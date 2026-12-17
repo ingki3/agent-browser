@@ -21,6 +21,15 @@ from interface.mcp_server import BrowserMCPServer, envelope_json, tool_name
 from test_run_cli import requires_chromium  # noqa: E402,F401 - Chromium 유무 판정 재사용
 import ws95_layer_pages as P
 
+
+@pytest.fixture(autouse=True)
+def _ws105_pinned_allocator(monkeypatch):
+    """WS-105: 공개 번호 할당원만 관찰마다 1 부터로 고정(바이트·골든 비교 — 번호 규칙은 test_ws105_id_lifecycle.py)."""
+    from ws105_pin import pin_allocator
+
+    pin_allocator(monkeypatch)
+
+
 PAGES = P.pages()
 OBSERVE = tool_name(ActionType.OBSERVE_PAGE)
 NAVIGATE = tool_name(ActionType.NAVIGATE)

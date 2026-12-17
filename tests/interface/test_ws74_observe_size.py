@@ -104,6 +104,9 @@ async def test_real_capture_force_full_tree_summary_cut_with_elements_and_calend
 @requires_chromium
 async def test_real_capture_default_top20_unchanged_by_f2(hana_site, tmp_path, monkeypatch):
     """합격 3(NB4): 기본 top-20 관찰은 자르기가 없고, elements·data.repeated 가 F2 정렬과 무관하다(기존 순서와 같다)."""
+    from ws105_pin import pin_allocator
+
+    pin_allocator(monkeypatch)  # WS-105: 두 서버의 공개 번호 할당원만 관찰마다 1 부터(서버 전체 비중복 번호 — 나머지는 그대로 비교)
     res = await _observe(tmp_path, hana_site + "/", {})
     assert res.success, res.error_message
     assert "truncated" not in res.data
