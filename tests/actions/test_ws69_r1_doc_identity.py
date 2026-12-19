@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -176,15 +177,132 @@ async def test_post_dcl_other_document_is_partial_success_with_documents(server,
 
 
 # -- 3. 같은 문서 유지 — 부분 성공 그대로 ---------------------------------------------------------
+# WS-107 (#195): 2단계 시간 초과 뒤 readyState 판독은 시작+timeout_ms+유예 마감 안에서만 한다(제품 예산·판정 불변).
+# 부하로 판독 직전 루프가 멈춰 마감을 넘기면 의도된 보수 실패(b)가 난다. 응답 모양만으로는 '정상 ready 를 거부한
+# 결함'과 '예산 소진'을 가를 수 없으므로(리뷰 P1), 시험 안에서만 원래 판독을 감싸 원인(진입·반환 잔여, 반환값, 내부
+# 판독 취소)을 기록하고 원인이 확인된 경우에만 (b) 를 받는다. 문서 수는 응답 밖 실제 커밋 계수로 본다(리뷰 P2).
+
+_LOAD_STATE_A = {"requested": "networkidle", "reached": "domcontentloaded", "timed_out": True}
+_HINT_B = "응답이 느려 문서가 열리지 않음 — 주소를 확인하거나 timeout_ms 를 늘려 다시 시도하세요."
+_FINAL = {"/poll": "/poll", "/spa": "/spa/next"}  # 같은 문서 안 이동(pushState)은 문서 교체가 아니다
+
+
+def _probe_read(monkeypatch, server: str, *, pause_s: float = 0.0) -> dict:
+    """원래 판독(`_bounded_ready_state`·`_main_ready_state`)과 커밋 계수기를 감싸 원인을 기록한다(시험 안에서만).
+
+    pause_s 는 원래 판독 **직전** 정지(부하로 루프가 멈춘 상황의 결정적 재현) — 0 이면 정지 없음.
+    """
+    import time
+
+    from actions import ActionDispatcher
+
+    watch = ActionDispatcher._watch_document_commits
+    bounded = ActionDispatcher._bounded_ready_state
+    main_read = ActionDispatcher._main_ready_state
+    rec: dict = {"calls": 0, "pings": 0, "cancelled": False, "commits": None}
+
+    def spy_watch(self, page):  # noqa: ANN001
+        state = watch(self, page)
+        rec["commits"] = state
+
+        def on_request(req):  # noqa: ANN001
+            if req.url.startswith(server + "/ping?"):
+                rec["pings"] += 1
+
+        page.on("request", on_request)
+        return state
+
+    async def spy_bounded(self, page, deadline, loop):  # noqa: ANN001
+        rec["calls"] += 1
+        rec["commits_before"] = rec["commits"]["count"]
+        rec["pings_before"] = rec["pings"]
+        if pause_s:
+            time.sleep(pause_s)  # 루프 전체 정지(이벤트 처리도 멈춤) — 실제 부하 정지와 같은 꼴
+        rec["enter_s"] = deadline - loop.time()
+        value = await bounded(self, page, deadline, loop)
+        rec["leave_s"] = deadline - loop.time()
+        rec["ready"] = value
+        rec["commits_after"] = rec["commits"]["count"]
+        return value
+
+    async def spy_main(self, page):  # noqa: ANN001
+        try:
+            return await main_read(self, page)
+        except asyncio.CancelledError:
+            rec["cancelled"] = True  # 마감(wait_for) 이 내부 판독을 실제로 취소했다
+            raise
+
+    monkeypatch.setattr(ActionDispatcher, "_watch_document_commits", spy_watch)
+    monkeypatch.setattr(ActionDispatcher, "_bounded_ready_state", spy_bounded)
+    monkeypatch.setattr(ActionDispatcher, "_main_ready_state", spy_main)
+    return rec
+
+
+def _is_shape_a(r, final: str) -> bool:  # noqa: ANN001
+    """(a) 기존 부분 성공 — 정확한 모양(`documents` 키 없음, `nav_failure` 없음)."""
+    return (r.success is True and r.error_code is None and r.data.get("url") == final
+            and r.data.get("load_state") == _LOAD_STATE_A and "nav_failure" not in r.data)
+
+
+def _is_shape_b(r) -> bool:  # noqa: ANN001
+    """(b) 예산 소진 보수 실패 — 실측 모양 그대로(D:7608→_navigate_failure). latency_ms 값은 고정하지 않는다."""
+    return (r.success is False and r.action == "navigate" and r.retry_safe is True
+            and r.error_code is ErrorCode.NAVIGATE_TIMEOUT and set(r.data) == {"nav_failure", "hint", "latency_ms"}
+            and r.data["nav_failure"] == {"kind": "timeout"} and r.data["hint"] == _HINT_B)
+
+
+def _assert_same_document_evidence(rec: dict, r, final: str, expected: str) -> None:  # noqa: ANN001
+    """공통 전제 — 최종 주소 정확 일치, 실제 폴링, 판독 1회, 판독 전후·끝 주 문서 커밋 1회."""
+    assert final == r.current_url == expected, (final, r.current_url, expected)
+    assert rec["calls"] == 1, rec
+    assert rec["pings_before"] >= 2, rec  # 끝없는 폴링이 실제로 돌았다(networkidle 이 오지 않는 이유)
+    assert rec["commits_before"] == rec["commits_after"] == rec["commits"]["count"] == 1, rec
 
 
 @pytest.mark.parametrize("path", ["/poll", "/spa"])
-async def test_same_document_endless_polling_stays_partial_success(server, path):
+async def test_same_document_endless_polling_stays_partial_success(server, path, monkeypatch):
+    """원래 두 경로·1200ms. ready 를 읽었으면 (a) 만, 판독이 마감에 걸린 것이 확인될 때만 (b) — 나머지는 RED."""
+    rec = _probe_read(monkeypatch, server)
     r, final = await _run(server + path, "networkidle", timeout_ms=1200)
-    assert r.success is True, (r.error_message, r.data)
-    assert r.data["load_state"] == {"requested": "networkidle", "reached": "domcontentloaded", "timed_out": True}
-    if path == "/spa":
-        assert final.endswith("/spa/next")  # 같은 문서 안 이동은 문서 교체가 아니다
+    _assert_same_document_evidence(rec, r, final, server + _FINAL[path])
+    if rec["ready"] in ("interactive", "complete"):
+        assert _is_shape_a(r, final), (rec, r.error_code, r.data)
+    elif rec["ready"] is None and (rec["enter_s"] <= 0 or (rec["cancelled"] and rec["leave_s"] <= 0)):
+        assert _is_shape_b(r), (rec, r.error_code, r.data)  # 예산 소진 — 의도된 보수 실패
+    else:
+        pytest.fail(f"판독 원인이 예산 소진이 아닌데 부분 성공이 아니다: {rec} {r.error_code} {r.data}")
+
+
+@pytest.mark.parametrize("path", ["/poll", "/spa"])
+async def test_same_document_read_after_stall_is_conservative_failure(server, path, monkeypatch):
+    """원래 판독 직전 150ms 정지 → 진입 잔여 음수, ready=None, (b) 만 (WS-99 실측 재현의 결정적 고정)."""
+    rec = _probe_read(monkeypatch, server, pause_s=0.15)
+    r, final = await _run(server + path, "networkidle", timeout_ms=1200)
+    _assert_same_document_evidence(rec, r, final, server + _FINAL[path])
+    assert rec["enter_s"] < 0 and rec["ready"] is None, rec
+    assert _is_shape_b(r), (rec, r.error_code, r.data)
+
+
+@pytest.mark.parametrize("path", ["/poll", "/spa"])
+async def test_same_document_read_with_margin_is_strict_partial_success(server, path, monkeypatch):
+    """여유 대조 — 실제 폴링 2회 뒤 2단계 시간 초과를 앞당겨 판독 예산을 넉넉히 남긴다. 실제 판독·판정은 그대로, (a) 만."""
+    from playwright.async_api import Page
+    from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
+    rec = _probe_read(monkeypatch, server)
+
+    async def early_timeout(self, state=None, **kwargs):  # noqa: ANN001
+        assert state == "networkidle", state
+        async with asyncio.timeout(0.95):
+            while rec["pings"] < 2:
+                await asyncio.sleep(0.005)
+        raise PlaywrightTimeoutError("Timeout 300ms exceeded.")
+
+    monkeypatch.setattr(Page, "wait_for_load_state", early_timeout)
+    r, final = await _run(server + path, "networkidle", timeout_ms=1200)
+    _assert_same_document_evidence(rec, r, final, server + _FINAL[path])
+    assert rec["enter_s"] > 0 and rec["ready"] in ("interactive", "complete"), rec
+    assert _is_shape_a(r, final), (rec, r.error_code, r.data)
 
 
 # -- 4. 1단계만 쓰는 경로(commit·domcontentloaded) — goto 가 끝났는데 오류 문서면 실패 -------------
