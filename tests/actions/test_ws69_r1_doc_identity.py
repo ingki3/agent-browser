@@ -8,8 +8,11 @@
 from __future__ import annotations
 
 import asyncio
+import math
+import re
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
@@ -185,10 +188,16 @@ async def test_post_dcl_other_document_is_partial_success_with_documents(server,
 _LOAD_STATE_A = {"requested": "networkidle", "reached": "domcontentloaded", "timed_out": True}
 _HINT_B = "응답이 느려 문서가 열리지 않음 — 주소를 확인하거나 timeout_ms 를 늘려 다시 시도하세요."
 _FINAL = {"/poll": "/poll", "/spa": "/spa/next"}  # 같은 문서 안 이동(pushState)은 문서 교체가 아니다
+#: 2단계 시간 초과 예외의 첫 줄(D:_navigate_failure → public_error_text). 숫자는 고정하지 않는다(실측 1189.52…ms).
+_TIMEOUT_MESSAGE = re.compile(r"Timeout \d+(?:\.\d+)?ms exceeded\.")
+#: 이벤트 루프 시계 해상도 — asyncio 는 예정 시각보다 이만큼 이른 타이머도 실행한다(BaseEventLoop._run_once).
+_CLOCK_RESOLUTION_S = time.get_clock_info("monotonic").resolution
 
 
 def _probe_read(monkeypatch, server: str, *, pause_s: float = 0.0) -> dict:
     """원래 판독(`_bounded_ready_state`·`_main_ready_state`)과 커밋 계수기를 감싸 원인을 기록한다(시험 안에서만).
+
+    기록: 판독 호출 수, 진입(enter_s)·반환(leave_s) 잔여, 반환값, 내부 판독 취소 여부와 **취소를 받은 순간의 잔여**(cancel_s).
 
     pause_s 는 원래 판독 **직전** 정지(부하로 루프가 멈춘 상황의 결정적 재현) — 0 이면 정지 없음.
     """
@@ -200,6 +209,7 @@ def _probe_read(monkeypatch, server: str, *, pause_s: float = 0.0) -> dict:
     bounded = ActionDispatcher._bounded_ready_state
     main_read = ActionDispatcher._main_ready_state
     rec: dict = {"calls": 0, "pings": 0, "cancelled": False, "commits": None}
+    left: list = [None]
 
     def spy_watch(self, page):  # noqa: ANN001
         state = watch(self, page)
@@ -218,6 +228,7 @@ def _probe_read(monkeypatch, server: str, *, pause_s: float = 0.0) -> dict:
         rec["pings_before"] = rec["pings"]
         if pause_s:
             time.sleep(pause_s)  # 루프 전체 정지(이벤트 처리도 멈춤) — 실제 부하 정지와 같은 꼴
+        left[0] = lambda: deadline - loop.time()  # 이 판독의 마감까지 남은 시간(내부 취소 시점 기록용)
         rec["enter_s"] = deadline - loop.time()
         value = await bounded(self, page, deadline, loop)
         rec["leave_s"] = deadline - loop.time()
@@ -229,7 +240,8 @@ def _probe_read(monkeypatch, server: str, *, pause_s: float = 0.0) -> dict:
         try:
             return await main_read(self, page)
         except asyncio.CancelledError:
-            rec["cancelled"] = True  # 마감(wait_for) 이 내부 판독을 실제로 취소했다
+            rec["cancelled"] = True  # 내부 판독이 실제로 취소됐다
+            rec["cancel_s"] = left[0]()  # 취소를 받은 그 순간의 잔여 — 반환 시점이 아니다(R1 P1)
             raise
 
     monkeypatch.setattr(ActionDispatcher, "_watch_document_commits", spy_watch)
@@ -248,7 +260,28 @@ def _is_shape_b(r) -> bool:  # noqa: ANN001
     """(b) 예산 소진 보수 실패 — 실측 모양 그대로(D:7608→_navigate_failure). latency_ms 값은 고정하지 않는다."""
     return (r.success is False and r.action == "navigate" and r.retry_safe is True
             and r.error_code is ErrorCode.NAVIGATE_TIMEOUT and set(r.data) == {"nav_failure", "hint", "latency_ms"}
-            and r.data["nav_failure"] == {"kind": "timeout"} and r.data["hint"] == _HINT_B)
+            and r.data["nav_failure"] == {"kind": "timeout"} and r.data["hint"] == _HINT_B
+            and isinstance(r.error_message, str) and _TIMEOUT_MESSAGE.fullmatch(r.error_message) is not None
+            and _is_finite_non_negative(r.data["latency_ms"]))
+
+
+def _is_finite_non_negative(value) -> bool:  # noqa: ANN001
+    """지연값 형태만 본다 — 소진 증거로 쓰지 않는다(리뷰 P1: latency 는 판독 뒤 지연으로도 커진다)."""
+    return (isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+            and value >= 0)
+
+
+def _assert_read_outcome(rec: dict, r, final: str) -> None:  # noqa: ANN001
+    """원인 확인형 오라클 — ready 를 읽었으면 (a) 만, 판독이 마감에 걸린 것이 확인될 때만 (b), 나머지는 RED."""
+    if rec["ready"] in ("interactive", "complete"):
+        assert _is_shape_a(r, final), (rec, r.error_code, r.data)
+    elif rec["ready"] is None and (rec["enter_s"] <= 0
+                                   or (rec["cancelled"] and rec["cancel_s"] <= _CLOCK_RESOLUTION_S)):
+        # 진입 때 이미 마감이 지났거나, 내부 판독이 **취소를 받은 순간** 마감에 닿아 있었다 — 반환 시점은 보지 않는다
+        # (조기 취소 뒤 정리만 늦어도 반환 잔여는 음수가 된다, R1 P1).
+        assert _is_shape_b(r), (rec, r.error_code, r.error_message, r.data)  # 예산 소진 — 의도된 보수 실패
+    else:
+        raise AssertionError(f"판독 원인이 예산 소진이 아닌데 부분 성공이 아니다: {rec} {r.error_code} {r.data}")
 
 
 def _assert_same_document_evidence(rec: dict, r, final: str, expected: str) -> None:  # noqa: ANN001
@@ -259,18 +292,28 @@ def _assert_same_document_evidence(rec: dict, r, final: str, expected: str) -> N
     assert rec["commits_before"] == rec["commits_after"] == rec["commits"]["count"] == 1, rec
 
 
+def _stage_two_times_out_early(monkeypatch, rec: dict) -> None:  # noqa: ANN001
+    """실제 `/ping` 2회 뒤 2단계(networkidle) 시간 초과를 앞당긴다 — 판독 진입 때 예산이 넉넉히 남는다(시험 안에서만)."""
+    from playwright.async_api import Page
+    from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
+    async def early_timeout(self, state=None, **kwargs):  # noqa: ANN001
+        assert state == "networkidle", state
+        async with asyncio.timeout(0.95):
+            while rec["pings"] < 2:
+                await asyncio.sleep(0.005)
+        raise PlaywrightTimeoutError("Timeout 300ms exceeded.")
+
+    monkeypatch.setattr(Page, "wait_for_load_state", early_timeout)
+
+
 @pytest.mark.parametrize("path", ["/poll", "/spa"])
 async def test_same_document_endless_polling_stays_partial_success(server, path, monkeypatch):
     """원래 두 경로·1200ms. ready 를 읽었으면 (a) 만, 판독이 마감에 걸린 것이 확인될 때만 (b) — 나머지는 RED."""
     rec = _probe_read(monkeypatch, server)
     r, final = await _run(server + path, "networkidle", timeout_ms=1200)
     _assert_same_document_evidence(rec, r, final, server + _FINAL[path])
-    if rec["ready"] in ("interactive", "complete"):
-        assert _is_shape_a(r, final), (rec, r.error_code, r.data)
-    elif rec["ready"] is None and (rec["enter_s"] <= 0 or (rec["cancelled"] and rec["leave_s"] <= 0)):
-        assert _is_shape_b(r), (rec, r.error_code, r.data)  # 예산 소진 — 의도된 보수 실패
-    else:
-        pytest.fail(f"판독 원인이 예산 소진이 아닌데 부분 성공이 아니다: {rec} {r.error_code} {r.data}")
+    _assert_read_outcome(rec, r, final)
 
 
 @pytest.mark.parametrize("path", ["/poll", "/spa"])
@@ -286,23 +329,100 @@ async def test_same_document_read_after_stall_is_conservative_failure(server, pa
 @pytest.mark.parametrize("path", ["/poll", "/spa"])
 async def test_same_document_read_with_margin_is_strict_partial_success(server, path, monkeypatch):
     """여유 대조 — 실제 폴링 2회 뒤 2단계 시간 초과를 앞당겨 판독 예산을 넉넉히 남긴다. 실제 판독·판정은 그대로, (a) 만."""
-    from playwright.async_api import Page
-    from playwright.async_api import TimeoutError as PlaywrightTimeoutError
-
     rec = _probe_read(monkeypatch, server)
-
-    async def early_timeout(self, state=None, **kwargs):  # noqa: ANN001
-        assert state == "networkidle", state
-        async with asyncio.timeout(0.95):
-            while rec["pings"] < 2:
-                await asyncio.sleep(0.005)
-        raise PlaywrightTimeoutError("Timeout 300ms exceeded.")
-
-    monkeypatch.setattr(Page, "wait_for_load_state", early_timeout)
+    _stage_two_times_out_early(monkeypatch, rec)
     r, final = await _run(server + path, "networkidle", timeout_ms=1200)
     _assert_same_document_evidence(rec, r, final, server + _FINAL[path])
     assert rec["enter_s"] > 0 and rec["ready"] in ("interactive", "complete"), rec
     assert _is_shape_a(r, final), (rec, r.error_code, r.data)
+
+
+# -- 3-1. 오라클 자체의 반례 (WS-107 R1 독립 검증 P1·P2) ---------------------------------------------
+# 오라클이 '마감 전에 이미 끝난 판독'·'모양만 같은 실패'를 예산 소진 (b) 로 받아 주면 위 시험은 결함을 놓친다.
+# 시험 안에서만 판독·실패 결과를 고장 내고, 같은 오라클(_assert_read_outcome)이 그것을 거부하는지 직접 본다.
+
+
+def _hanging_read(monkeypatch) -> None:  # noqa: ANN001
+    """내부 판독이 끝나지 않는다 — 판독은 바깥 대기(wait_for)의 취소로만 끝난다."""
+    from actions import ActionDispatcher
+
+    async def hang(self, page):  # noqa: ANN001
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(ActionDispatcher, "_main_ready_state", hang)
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["early", "earlyLate"])
+@pytest.mark.parametrize("path", ["/poll", "/spa"])
+async def test_oracle_rejects_read_cancelled_before_deadline(server, path, late, monkeypatch):
+    """마감 전 조기 취소 — 반환을 마감 뒤로 늦춰도(earlyLate) 소진이 아니다. 취소 **시점** 잔여로 판단한다(R1 P1)."""
+    from actions import ActionDispatcher
+
+    _hanging_read(monkeypatch)
+
+    async def cut_short(self, page, deadline, loop):  # noqa: ANN001
+        budget = deadline - loop.time()
+        assert budget > 0.2, budget  # 여유 대조와 같은 조건 — 조기 취소가 마감보다 확실히 앞선다
+        try:
+            return await asyncio.wait_for(self._main_ready_state(page), budget / 4)
+        except TimeoutError:
+            if late:
+                await asyncio.sleep(deadline - loop.time() + 0.06)  # 취소 뒤 반환만 마감 너머로
+            return None
+
+    monkeypatch.setattr(ActionDispatcher, "_bounded_ready_state", cut_short)
+    rec = _probe_read(monkeypatch, server)
+    _stage_two_times_out_early(monkeypatch, rec)
+    r, final = await _run(server + path, "networkidle", timeout_ms=1200)
+    _assert_same_document_evidence(rec, r, final, server + _FINAL[path])
+    assert rec["enter_s"] > 0 and rec["cancelled"] and rec["ready"] is None, rec
+    assert (rec["leave_s"] <= 0) is late, rec  # earlyLate 는 반환 잔여만 보면 소진처럼 보인다
+    assert _is_shape_b(r), (rec, r.error_code, r.error_message, r.data)  # 응답 모양도 (b) 그대로
+    with pytest.raises(AssertionError, match="예산 소진이 아닌데"):
+        _assert_read_outcome(rec, r, final)
+
+
+@pytest.mark.parametrize("path", ["/poll", "/spa"])
+async def test_oracle_accepts_read_cancelled_at_deadline(server, path, monkeypatch):
+    """대조 — 원래 대기가 끝나지 않는 판독을 마감에 실제로 취소하면 (b) 를 받는다."""
+    _hanging_read(monkeypatch)
+    rec = _probe_read(monkeypatch, server)
+    _stage_two_times_out_early(monkeypatch, rec)
+    r, final = await _run(server + path, "networkidle", timeout_ms=1200)
+    _assert_same_document_evidence(rec, r, final, server + _FINAL[path])
+    assert rec["enter_s"] > 0 and rec["cancelled"] and rec["ready"] is None and rec["leave_s"] <= 0, rec
+    _assert_read_outcome(rec, r, final)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("error_message", "not a timeout"),
+    ("error_message", "Timeout ms exceeded."),
+    ("latency_ms", None),
+    ("latency_ms", -1.0),
+    ("latency_ms", float("inf")),
+])
+async def test_oracle_rejects_wrong_timeout_failure_shape(server, field, value, monkeypatch):
+    """(b) 는 2단계 시간 초과 문구(`Timeout <숫자>ms exceeded.`)와 유한한 비음수 지연값까지 본다(R1 P2, 숫자는 고정 안 함)."""
+    from actions import ActionDispatcher
+
+    original = ActionDispatcher._navigate_failure
+
+    def broken(self, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003
+        result = original(self, *args, **kwargs)
+        if field == "error_message":
+            result.error_message = value
+        else:
+            result.data["latency_ms"] = value  # 디스패처 끝 setdefault 가 이 값을 그대로 둔다
+        return result
+
+    monkeypatch.setattr(ActionDispatcher, "_navigate_failure", broken)
+    rec = _probe_read(monkeypatch, server, pause_s=0.15)
+    r, final = await _run(server + "/poll", "networkidle", timeout_ms=1200)
+    _assert_same_document_evidence(rec, r, final, server + "/poll")
+    assert rec["enter_s"] < 0 and rec["ready"] is None, rec
+    assert (r.error_message if field == "error_message" else r.data["latency_ms"]) == value  # 고장이 결과에 남았다
+    with pytest.raises(AssertionError):
+        _assert_read_outcome(rec, r, final)
 
 
 # -- 4. 1단계만 쓰는 경로(commit·domcontentloaded) — goto 가 끝났는데 오류 문서면 실패 -------------
