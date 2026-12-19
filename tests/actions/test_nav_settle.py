@@ -159,6 +159,16 @@ async def _click(engine, page, d, name):
     return await d.dispatch(ActionType.CLICK, {"element_id": eid, "epoch": engine.epoch})
 
 
+async def _settle_baseline(d):
+    """WS-106 (#294): 주 문서 click 의 즉시 약한 효과는 직전 액션 뒤 기록(기준선)이 0.3초보다 짧으면 0.3초 더 본다.
+    이 파일은 page.goto 직후(디스패처 액션 없이 — 기록기 미장착) 누르므로, 이동 감지 창(NAV_DETECT_MS)만 재는 시험은
+    액션 사이 대기를 둔 사용처처럼 기록기를 걸고 0.35초 기다린 뒤 누른다(0.3초 관찰 비용은 test_ws106_main_attribution)."""
+    import asyncio
+
+    await d._arm_main_recorder()  # noqa: SLF001
+    await asyncio.sleep(0.35)
+
+
 # (a) 폼 제출(Enter) — 응답 800ms 지연
 @requires_chromium
 async def test_enter_submit_waits_for_result_document(server):
@@ -240,6 +250,7 @@ async def test_js_location_change_after_window_is_not_waited(server):
 
     async with async_playwright() as pw:
         b, page, engine, d = await _open(pw, server + "/?late=400")
+        await _settle_baseline(d)
         t0 = time.perf_counter()
         r = await _click(engine, page, d, "늦은 이동")
         elapsed = (time.perf_counter() - t0) * 1000
@@ -279,6 +290,7 @@ async def test_js_location_change_at_130ms_not_waited_with_small_window(server, 
     monkeypatch.setattr(dmod, "NAV_DETECT_MS", 50)
     async with async_playwright() as pw:
         b, page, engine, d = await _open(pw, server + f"/?late={_LATE_MS}")
+        await _settle_baseline(d)
         r = await _click(engine, page, d, "늦은 이동")
         await b.close()
     assert "nav_wait_ms" not in r.data, r.data
@@ -292,6 +304,7 @@ async def test_click_without_navigation_adds_at_most_detect_window(server):
 
     async with async_playwright() as pw:
         b, page, engine, d = await _open(pw, server + "/")
+        await _settle_baseline(d)
         t0 = time.perf_counter()
         r = await _click(engine, page, d, "더하기")
         elapsed = (time.perf_counter() - t0) * 1000

@@ -30,7 +30,7 @@ import logging
 import os
 import time
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from contracts import ActionResult, ActionType, ErrorCode
@@ -192,6 +192,25 @@ class _LateDocStatus:
                 self.page.remove_listener("response", self._on)
             except Exception:  # noqa: BLE001 — 닫힌 탭
                 pass
+
+
+class _LatePre:
+    """WS-106 (리뷰 P1 대기 공백): 주 문서 귀속이 사후 관찰(TOP_SPONTANEOUS_WINDOW_MS)을 기다리기 **전에** 잡아 둔 늦은 효과
+    창의 기준 — 문서·이력 기준(st), 문서 응답 status·문서 요청 감시, popup·dialog 수. 기각되면 창이 이것을 이어받아 대기 중의
+    정상 커밋·pushState·popup 을 놓치지 않는다(대기 중 dialog 는 창 규칙대로 근거가 아니다). 창 예산(3초)은 그대로."""
+
+    def __init__(self, statuses: "_LateDocStatus", popups0: int, dialogs0: int) -> None:
+        self.statuses = statuses
+        self.watch: Optional["_NavWatch"] = None
+        self.st: Dict[str, Any] = {"world": None, "top_cdp": None, "base": None, "top_base": None, "hist0": None}
+        self.popups0 = popups0
+        self.dialogs0 = dialogs0
+
+    def close(self) -> None:
+        if self.watch is not None:
+            self.watch.close()
+            self.watch = None
+        self.statuses.close()
 
 
 class _OpenWatch:
@@ -1405,6 +1424,155 @@ _TOP_RECORDER_READ_JS = """
 }
 """
 
+#: WS-106 (#294): 주 문서 click 즉시 판정에서 귀속하는 약한 신호. 나머지(주소·새 탭·대상 속성·값·checked)는 강한 신호다.
+_MAIN_WEAK_SIGNALS = ("text_changed", "dom_delta")
+#: 주 문서 기록기 판독 한 번의 상한(초) — 격리 world 생성·판독이 멈춰도 click 을 붙잡지 않는다(실패 = 귀속 불가).
+_MAIN_RECORDER_TIMEOUT_S = 1.0
+
+#: WS-106 (#294, 확정 권고 1): 주 문서 변화 기록기. 페이지가 보지도 바꾸지도 못하는 **격리 world** 에 산다(주 world 전역·
+#: MutationObserver 생성자를 쓰지 않는다). 노드마다 변화 시각을 모으는 것은 프레임 쪽(_TOP_RECORDER_ARM_JS)과 같고, 더해서
+#: * 열린 shadow root 안 변화(capture_state 의 글자 범위와 같게) — 장착·시작·판독 때 새 root 를 찾아 함께 관찰한다.
+#: * 표시 전환 — hidden·open 의 있음/없음이 바뀐 경우, style·class 는 글자가 있고 포인터·포커스 줄기 밖인 요소만(마우스
+#:   올림·포커스 표시 같은 무관 속성 변경을 효과로 세지 않는다). 그 밖의 속성(data-*·aria-*)은 기록하지 않는다.
+#: * 새 자식의 출생 부모·시각 — 클릭 뒤 자발 부모 아래 태어난 자식(매번 자식을 갈아 끼우는 광고)은 자발 부모 몫이다.
+_MAIN_RECORDER_ARM_JS = """(() => {
+  const g = globalThis;
+  const prev = g.__abMainRec;
+  if (prev && prev.obs) prev.obs.disconnect();
+  const OPTS = { subtree: true, childList: true, characterData: true, attributes: true,
+                 attributeFilter: ['hidden', 'open', 'style', 'class'], attributeOldValue: true };
+  const ids = new WeakMap();
+  let seq = 0;
+  const elOf = (n) => {
+    let d = 0;
+    while (n && n.nodeType !== 1 && d++ < 64) n = n.nodeType === 11 ? n.host : n.parentNode;
+    return n && n.nodeType === 1 ? n : null;
+  };
+  const key = (n) => {
+    n = elOf(n);
+    if (!n) return 0;
+    let k = ids.get(n);
+    if (!k) { k = ++seq; ids.set(n, k); }
+    return k;
+  };
+  const rec = { times: new Map(), born: new Map(), overflow: false, armed: performance.now() };
+  const counts = (m) => {
+    if (m.type !== 'attributes') return true;
+    const t = m.target, a = m.attributeName;
+    if (a === 'hidden' || a === 'open') return (m.oldValue === null) !== !t.hasAttribute(a);
+    if (m.oldValue === t.getAttribute(a)) return false;
+    let hot = true;
+    try {
+      const act = document.activeElement;
+      hot = t.matches(':hover') || (act !== null && t.contains(act));
+    } catch (e) { hot = true; }
+    return !hot && !!(t.textContent || '').trim();
+  };
+  const note = (k, t) => {
+    let arr = rec.times.get(k);
+    if (!arr) {
+      if (rec.times.size >= 5000) { rec.overflow = true; return; }
+      arr = []; rec.times.set(k, arr);
+    }
+    if (arr.length < 32) arr.push(t); else arr[31] = t;
+  };
+  const push = (list) => {
+    const t = performance.now();
+    for (const m of list) {
+      if (!counts(m)) continue;
+      const k = key(m.target);
+      note(k, t);
+      if (m.type !== 'childList') continue;
+      for (const a of m.addedNodes) {
+        if (a.nodeType !== 1) continue;
+        if (rec.born.size >= 5000) { rec.overflow = true; break; }
+        rec.born.set(key(a), [k, t]);
+      }
+    }
+  };
+  const obs = new MutationObserver(push);
+  const seen = new WeakSet();
+  const scan = () => {
+    const stack = [document];
+    let guard = 0;
+    while (stack.length && guard++ < 500) {
+      const root = stack.pop();
+      let all;
+      try { all = root.querySelectorAll('*'); } catch (e) { continue; }
+      for (const n of all) {
+        const sr = n.shadowRoot;
+        if (!sr) continue;
+        stack.push(sr);
+        if (!seen.has(sr)) { seen.add(sr); obs.observe(sr, OPTS); }
+      }
+    }
+  };
+  obs.observe(document, OPTS);
+  scan();
+  rec.obs = obs; rec.push = push; rec.scan = scan;
+  g.__abMainRec = rec;
+  return true;
+})()"""
+
+#: click 시작 시각(주 문서 기록기). 기록기가 없으면(새 문서·격리 world 재생성) null — 지금 장착하고 기준선 없이 판정한다.
+_MAIN_RECORDER_START_JS = """(() => {
+  const r = globalThis.__abMainRec;
+  if (!r) return null;
+  r.scan();
+  r.push(r.obs.takeRecords());
+  return performance.now();
+})()"""
+
+#: 판독 식의 머리(시험이 판독 횟수를 센다). 뒤에 {"start", "end"} JSON 과 _MAIN_RECORDER_READ_TAIL 이 붙는다.
+_MAIN_RECORDER_READ_HEAD = "(() => { const ARGS = "
+#: 액션 창(start, end] 에서 바뀐 노드 중 창 밖(기준선·사후 창)에서도 바뀌었거나 그런 부모 아래 태어난 노드는 자발, 나머지는
+#: 효과. quiet = 창 밖 변화가 하나도 없다(기록 밖 변화 — CSS :focus-within 등 — 를 자발 페이지가 아닐 때만 허용하는 근거).
+_MAIN_RECORDER_READ_TAIL = """;
+  const r = globalThis.__abMainRec;
+  if (!r) return null;
+  r.scan();
+  r.push(r.obs.takeRecords());
+  const now = performance.now();
+  const end = ARGS.end === null ? now : ARGS.end;
+  const start = ARGS.start === null ? r.armed : ARGS.start;
+  const inAct = new Set(), outside = new Set();
+  for (const [k, arr] of r.times) {
+    for (const t of arr) { if (t > start && t <= end) inAct.add(k); else outside.add(k); }
+  }
+  const spont = (k) => {
+    let d = 0;
+    while (k !== undefined && d++ < 32) {
+      if (outside.has(k)) return true;
+      const b = r.born.get(k);
+      if (!b || b[1] <= start) return false;  // 클릭 전에 태어난 노드는 그 자신의 변화로만 판정
+      k = b[0];
+    }
+    return false;
+  };
+  let act = 0, sp = 0, effect = 0;
+  for (const k of inAct) { act++; if (spont(k)) sp++; else effect++; }
+  return { act: act, spontaneous: sp, effect: effect, quiet: outside.size === 0, overflow: r.overflow, end: end,
+           baseline_ms: Math.round(start - r.armed), post_ms: Math.round(now - end) };
+})()"""
+
+
+def _main_recorder_read_js(start: Optional[float], end: Optional[float]) -> str:
+    """주 문서 기록기 판독 식(격리 world 에서 평가). start/end 는 performance.now 값 또는 None."""
+    return _MAIN_RECORDER_READ_HEAD + json.dumps({"start": start, "end": end}) + _MAIN_RECORDER_READ_TAIL
+
+
+def _main_attributable(read: Any) -> bool:
+    """WS-106: 주 문서 기록 판독이 즉시 약한 변화를 이 click 의 효과로 인정하는가.
+
+    자발 노드 밖에서 액션 창에만 바뀐 노드가 있으면 인정. 액션 창 기록이 하나도 없으면(act=0 — CSS 로만 보이는 변화 등)
+    창 밖 변화도 전혀 없는 조용한 페이지일 때만 인정한다(자발 페이지의 기록 밖 변화는 귀속 근거가 없다 — 무조건 허용 금지).
+    판독 불가·기록 넘침은 인정하지 않는다(효과 0 → 기존 늦은 효과 창)."""
+    if not isinstance(read, dict) or read.get("overflow"):
+        return False
+    if int(read.get("effect") or 0) > 0:
+        return True
+    return int(read.get("act") or 0) == 0 and bool(read.get("quiet"))
+
 
 @dataclass
 class DispatchContext:
@@ -2176,6 +2344,14 @@ class ActionDispatcher:
         #: WS-30 R1 BLOCKING-4: 프레임 안 액션 직전 최상위 기록기 시각(performance.now), 판정 기록.
         self._top_start: Optional[float] = None
         self._top_attribution: Optional[Dict[str, Any]] = None
+        #: WS-106 (#294): 주 문서 click 의 기록기 시작 시각·귀속 판독(응답에 싣지 않는다)·기각 여부·대기 전 창 기준.
+        self._main_start: Optional[float] = None
+        self._main_attribution: Optional[Dict[str, Any]] = None
+        self._main_rejected = False
+        self._main_pre: Optional[_LatePre] = None
+        self._main_arm_task: Optional["asyncio.Future[None]"] = None
+        self._main_armed_mono: Optional[float] = None  # 마지막 장착 시각(monotonic) — 기준선 길이 추정
+        self._main_short = True
         #: WS-29 R1 NB-1: 사람 승인 증표로 실행하는 호출은 자가 치유(유사 이름 대체)를 끈다 —
         #: 승인한 그 요소가 아니면 실행하지 않는다. MCP 서버가 그 호출 동안만 켠다.
         #: WS-57 R1(R2)·WS-56 R1 B2: 호출 단위 상태 — 인스턴스 boolean 이면 같은 디스패처를 쓰는 동시 호출 하나가
@@ -3047,7 +3223,19 @@ class ActionDispatcher:
         entry = cache.get(key)
         if entry is not None and entry[0] is page:
             return entry[1]
-        session = await page.context.new_cdp_session(page)
+        # WS-106: 백그라운드 기록기 장착과 다른 판독이 동시에 오면 세션을 둘 만들지 않는다 — 진행 중 생성을 같이 쓴다.
+        pending = self.__dict__.setdefault("_gate_cdp_pending", {})
+        got = pending.get(key)
+        if got is not None and got[0] is page:
+            return await asyncio.shield(got[1])
+        task = asyncio.ensure_future(page.context.new_cdp_session(page))
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        pending[key] = (page, task)
+        try:
+            session = await asyncio.shield(task)
+        finally:
+            if pending.get(key, (None, None))[1] is task:
+                pending.pop(key, None)
         cache[key] = (page, session)
         return session
 
@@ -3211,12 +3399,31 @@ class ActionDispatcher:
         key = (id(cdp), frame_id, loader)
         if not fresh and key in worlds:
             return worlds[key]
+        # WS-106: 같은 문서에서 동시에 만들지 않는다(백그라운드 기록기 장착과 서버 꼬리 판독이 겹칠 때) — 진행 중 생성을 같이 쓴다.
+        pending = self.__dict__.setdefault("_gate_world_pending", {})
+        if not fresh and key in pending:
+            return await asyncio.shield(pending[key])
         for k in [k for k in worlds if k[0] == id(cdp) and k[1] == frame_id]:
             worlds.pop(k, None)  # 같은 프레임의 이전 문서 것
-        world = await cdp.send("Page.createIsolatedWorld",
-                               {"frameId": frame_id, "worldName": _GATE_WORLD_NAME})
-        worlds[key] = int(world["executionContextId"])
-        return worlds[key]
+
+        async def create() -> int:
+            world = await cdp.send("Page.createIsolatedWorld",
+                                   {"frameId": frame_id, "worldName": _GATE_WORLD_NAME})
+            return int(world["executionContextId"])
+
+        task = asyncio.ensure_future(create())
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())  # 기다리던 쪽이 취소돼도 예외를 거둔다
+        pending[key] = task
+        latest = self.__dict__.setdefault("_gate_world_latest", {})
+        latest[(id(cdp), frame_id)] = task
+        try:
+            ctx_id = await asyncio.shield(task)
+        finally:
+            if pending.get(key) is task:
+                pending.pop(key, None)
+        if latest.get((id(cdp), frame_id)) is task:
+            worlds[key] = ctx_id  # 그 사이 같은 프레임에 더 늦게 시작한 생성(다음 문서)이 있으면 옛 문서 것은 캐시하지 않는다
+        return ctx_id
 
     async def _in_gate_world(self, cdp: Any, frame_id: str, run: Any,
                              expect_loader: Optional[str] = None) -> Any:
@@ -3961,6 +4168,10 @@ class ActionDispatcher:
         self.last_late_deadline = None
         # WS-97 R4: 창 결과도 호출마다 비운다 — 앞 click 의 "none" 이 이번 호출 문구(창 진입 여부)로 새지 않게.
         self._late_outcome = None
+        # WS-106: 주 문서 귀속 판독·기각도 호출마다 비운다(앞 click 의 기각이 이번 판정으로 새지 않게).
+        self._main_attribution = None
+        self._main_rejected = False
+        self._main_start = None
         self._late_t0 = time.monotonic()  # WS-97 B/02: 늦은 효과 창이 효과 없이 끝나면 서버 꼬리 상한의 기준(이 호출 시작)
         top_at_start = self._top_page()
         # WS-97 B/01: 액션 밖 팝업(타이머 광고 등)을 자발로 적도록 이 탭에 생성 기록을 단다(왕복 0).
@@ -3990,11 +4201,15 @@ class ActionDispatcher:
                 closed_by_exc = await self._closing(top_at_start)
             # WS-83(B4): 이번 액션 중 이 호출의 탭이 닫혔다(팝업이 스스로 닫음 등) — 닫힌 탭에 남지 않는다.
             result = await self._after_tab_closed(action, params, result, top_at_start, closed_by_exc)
-        if self.ctx.root_page is not None and action not in _TOP_RECORDER_KEEP_ACTIONS:
+        if action not in _TOP_RECORDER_KEEP_ACTIONS:
             # R1 BLOCKING-4: 다음 액션까지의 대기 시간을 최상위 자발 변화 기준선으로 쓴다.
             # 읽기 전용 액션(관찰·추출·스크린샷·대기)은 기준선을 끊지 않는다 — 에이전트는 보통
             # observe → click 순서라, 관찰마다 다시 시작하면 기준선이 그 사이 몇 ms 로 줄어든다.
-            await self._arm_top_recorder()
+            if self.ctx.root_page is not None:
+                await self._arm_top_recorder()
+            else:
+                # WS-106 (#294): 주 문서도 같은 규칙 — navigate 등 직후부터 격리 world 에 기록한다.
+                await self._arm_main_recorder()
         if self._top_attribution is not None:
             result.data.setdefault("top_change_attribution", self._top_attribution)
             self._top_attribution = None
@@ -4618,6 +4833,132 @@ class ActionDispatcher:
         except Exception:  # noqa: BLE001 — 문서 교체 중·가짜 페이지
             pass
 
+    # -- WS-106 (#294): 주 문서 click 즉시 판정의 자발 변화 귀속 ------------------------------------------------------
+
+    async def _arm_main_recorder(self) -> None:
+        """주 문서(최상위) 컨텍스트면 격리 world 변화 기록을 새로 시작한다(액션 사이 대기 = 자발 변화 기준선).
+
+        응답을 늦추지 않도록 백그라운드로 건다(이동 중 문서에서는 격리 world 판독이 수백 ms 걸릴 수 있다 — 기준 응답 시각·
+        current_url 이 바뀌지 않게). 다음 click 시작(_main_rec_start)이 끝나기를 기다린다."""
+        if self.ctx.root_page is not None:
+            return
+        prev = self.__dict__.get("_main_arm_task")
+        if prev is not None and not prev.done():
+            prev.cancel()
+
+        async def arm() -> None:
+            try:
+                await asyncio.wait_for(self.isolated_eval(_MAIN_RECORDER_ARM_JS), _MAIN_RECORDER_TIMEOUT_S)
+                self._main_armed_mono = time.monotonic()
+            except Exception:  # noqa: BLE001 — 문서 교체 중·가짜 페이지·격리 world 없음: click 시작 때 다시 장착한다
+                pass
+
+        self._main_arm_task = asyncio.ensure_future(arm())
+
+    async def _main_arm_settled(self) -> None:
+        """백그라운드 장착이 진행 중이면 끝나기를 기다린다(상한 _MAIN_RECORDER_TIMEOUT_S, 실패는 무시)."""
+        task = self.__dict__.get("_main_arm_task")
+        self._main_arm_task = None
+        if task is not None and not task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(task), _MAIN_RECORDER_TIMEOUT_S)
+            except BaseException as exc:  # noqa: BLE001 — 장착 실패·시간 초과: 시작 판독이 없으면 지금 장착한다
+                if isinstance(exc, asyncio.CancelledError) and not task.cancelled():
+                    raise
+
+    async def _main_rec_start(self) -> None:
+        """주 문서 click 직전: 기록기의 액션 시작 시각을 찍는다. 기록기가 없으면 지금 장착(기준선 없음 → 사후 창으로 판정)."""
+        self._main_start = None
+        await self._main_arm_settled()
+        armed = self.__dict__.get("_main_armed_mono")
+        # 기준선이 짧을 것 같은가(0.3초 관찰을 기다릴 쪽) — 그때만 판독 전에 늦은 창 기준을 잡는다(_main_change_attributable).
+        self._main_short = armed is None or (time.monotonic() - armed) * 1000 < TOP_SPONTANEOUS_WINDOW_MS
+        try:
+            started = await asyncio.wait_for(self.isolated_eval(_MAIN_RECORDER_START_JS), _MAIN_RECORDER_TIMEOUT_S)
+            if started is None:
+                self._main_short = True
+                await asyncio.wait_for(self.isolated_eval(_MAIN_RECORDER_ARM_JS), _MAIN_RECORDER_TIMEOUT_S)
+                self._main_armed_mono = time.monotonic()
+            self._main_start = started if isinstance(started, (int, float)) else None
+        except Exception:  # noqa: BLE001 — 기록 못 함: 판독도 실패해 귀속하지 않는다(효과 0 → 기존 창, fail-closed)
+            pass
+
+    def _main_weak_only(self, post: PostConditionResult) -> bool:
+        """즉시 판정이 주 문서의 약한 신호(text_changed·dom_delta)뿐인가 — 이때만 귀속한다(확정 권고 1).
+
+        강한 신호(주소·새 탭·대상 속성·값·checked)·즉시 dialog·프레임 컨텍스트는 귀속하지 않는다(지금 판정 그대로)."""
+        if self.ctx.root_page is not None or not post.satisfied or self._dialog_signals():
+            return False
+        effect = [s for s in post.signals if not s.startswith("focus_moved")]
+        return bool(effect) and all(s.startswith(_MAIN_WEAK_SIGNALS) for s in effect)
+
+    async def _main_change_attributable(self, popups: List[Any]) -> bool:
+        """주 문서의 즉시 약한 변화가 이 click 의 효과인가 — 격리 world 기록으로 한 번 판정한다.
+
+        프레임 쪽(_top_change_attributable)과 같은 규칙: 기준선이 TOP_SPONTANEOUS_WINDOW_MS 보다 짧고 인정 쪽이면 그만큼 더 보고
+        다시 판정한다. 기다리기 **전에** 늦은 효과 창의 기준을 잡아 둔다(_late_prepare — 대기 중 이동·pushState·popup 보존).
+        판독 불가·넘침은 인정하지 않는다. 판독 결과는 self._main_attribution(응답에 싣지 않는다)."""
+        start = self.__dict__.get("_main_start")
+        read: Any = None
+        # 창 기준은 0.3초 관찰을 기다릴 때 그 **전에** 잡는다 — 그 사이 문서가 바뀌면(이동 중 판독 실패 포함) 창이 클릭 때
+        # 문서를 기준으로 그 이동을 본다(리뷰 P1 대기 공백). 기준선이 짧을 것 같으면 판독 전에, 아니면 대기 직전에. 인정되면 닫는다.
+        if self.__dict__.get("_main_short", True):
+            self._main_pre = await self._late_prepare(popups)
+        try:
+            read = await asyncio.wait_for(self.isolated_eval(_main_recorder_read_js(start, None)),
+                                          _MAIN_RECORDER_TIMEOUT_S)
+            self._main_attribution = read if isinstance(read, dict) else None
+            if _main_attributable(read) and int(read.get("baseline_ms") or 0) < TOP_SPONTANEOUS_WINDOW_MS:
+                # 기준선이 짧다 — 그 주기보다 느린 자발 변화를 기준선이 못 봤을 수 있으니 사후 창만큼 더 본다.
+                if self.__dict__.get("_main_pre") is None:
+                    self._main_pre = await self._late_prepare(popups)
+                await asyncio.sleep(TOP_SPONTANEOUS_WINDOW_MS / 1000)
+                read = await asyncio.wait_for(self.isolated_eval(_main_recorder_read_js(start, read.get("end"))),
+                                              _MAIN_RECORDER_TIMEOUT_S)
+        except Exception:  # noqa: BLE001 — 문서 교체 중·격리 world 없음·시간 초과: 귀속 불가(효과 0 → 기존 창)
+            read = None
+        if isinstance(read, dict):
+            self._main_attribution = read
+        ok = _main_attributable(read)
+        if ok:
+            self._close_main_pre()
+        return ok
+
+    async def _late_prepare(self, popups: List[Any]) -> _LatePre:
+        """늦은 효과 창의 기준을 대기 전에 잡는다(창 _setup 과 같은 판독 — CDP 문서·이력, 문서 응답 status·요청 감시).
+        못 읽은 부분은 창 시작에 다시 읽는다(그 사이 효과는 놓침 — fail-closed). 관계 탭 감시는 창처럼 여기서 끝낸다."""
+        top = self._top_page()
+        pre = _LatePre(_LateDocStatus(top), len(popups), len(self.__dict__.get("_dialogs") or []))
+        self._unwatch_related()
+        if self.ctx.nav_settle:
+            w = _NavWatch(top)
+            pre.watch = w if w.active else None
+        st = pre.st
+
+        async def read() -> None:
+            st["top_cdp"] = await self._gate_cdp_for(top)
+            world = await self._select_frame_world()
+            if world is None:
+                return
+            st["world"] = (world[0], world[1])
+            st["base"] = await self._late_frame(*st["world"])
+            if st["base"] is not None:
+                st["hist0"] = await self._late_history(st["top_cdp"])
+
+        try:
+            await asyncio.wait_for(read(), _MAIN_RECORDER_TIMEOUT_S)
+        except Exception:  # noqa: BLE001 — 문서 교체 중·시간 초과: 창 시작에 다시(B2)
+            pass
+        if st["hist0"] is None:
+            st["base"] = None  # 문서·이력 기준은 함께 — 이력 없이 문서만 잡지 않는다(창이 둘 다 다시 읽는다)
+        return pre
+
+    def _close_main_pre(self) -> None:
+        pre = self.__dict__.get("_main_pre")
+        self._main_pre = None
+        if pre is not None:
+            pre.close()
+
     @staticmethod
     def _top_effect_signals(root_before: Any, root_after: Any, weak_ok: bool) -> List[str]:
         """최상위 문서 전후 비교의 효과 신호(top:…).
@@ -4835,6 +5176,9 @@ class ActionDispatcher:
         self._clicked_node = None  # WS-90 R1: 이 발송이 실제로 누른 노드의 정체(클릭 직전에 잡는다)
         self._option_pre = None  # WS-102: 이 발송이 누른 ARIA option 의 클릭 전 상태(격리 world 보관 표지)
         self._fence_bound = None
+        if action is ActionType.CLICK and self.ctx.root_page is None:
+            # WS-106 (#294): 주 문서 click — 격리 world 기록기의 액션 시작 시각(전 상태 캡처보다 먼저).
+            await self._main_rec_start()
         before = await self._capture_state(self.ctx.page, handle)
         root_before = await self._capture_root(mark_start=True)
         self._late_outcome = None
@@ -4996,13 +5340,21 @@ class ActionDispatcher:
             # 효과가 이미 있으면 기다리지 않는다(정상 경로 지연 0).
             # 최상위의 약한 변화(text/dom)도 여기서는 "무언가 있음"으로 본다 — 그 경우 아래의
             # 자발 변화 관찰 창(TOP_SPONTANEOUS_WINDOW_MS)이 이 유예 대기를 겸한다(이중 대기 방지).
-            if not verify_post_condition(before, after).satisfied and not (
+            immediate = verify_post_condition(before, after)
+            # WS-106 (#294): 주 문서 click 의 즉시 효과가 약한 신호(text/dom)뿐이면 격리 world 기록으로 한 번 귀속한다 —
+            # 자발 변화면 효과 0 으로 보고 아래 창으로 한 번만 넘긴다(재클릭·두 번째 귀속 없음). 강한·목적 신호는 귀속 안 함.
+            rejected = self._main_weak_only(immediate) and not await self._main_change_attributable(popups)
+            self._main_rejected = rejected
+            if rejected or (not immediate.satisfied and not (
                 self._effect_beyond_target(root_before, root_after, weak_ok=True)
-            ):
+            )):
                 # WS-97 (#280): 한 번(150ms)이 아니라 LATE_EFFECT_WINDOW_MS 동안 150ms 주기로 다시 본다 — 효과 0 일 때만.
-                after, root_after = await self._late_effect_window(
-                    handle, before, after, root_before, root_after, popups
-                )
+                try:
+                    after, root_after = await self._late_effect_window(
+                        handle, before, after, root_before, root_after, popups
+                    )
+                finally:
+                    self._close_main_pre()
         self._off_popup(_on_popup)
         # WS-26b: 이 액션이 연 새 탭 — dispatch() 가 코어 탭 id 로 바꿔 data 에 싣는다.
         self._opened_pages = list(popups)
@@ -5115,8 +5467,12 @@ class ActionDispatcher:
         tail_deadline = (sent if isinstance(sent, float) else time.monotonic()) \
             + (LATE_EFFECT_WINDOW_MS + LATE_EFFECT_TAIL_MS) / 1000
         ow = self.__dict__.get("_late_open_watch")
-        dialogs0 = len(self.__dict__.get("_dialogs") or [])
-        popups0 = len(popups)
+        # WS-106: 주 문서 귀속이 사후 관찰을 기다렸으면 그 **전에** 잡은 기준(문서·이력·응답 status·요청 감시·popup·dialog 수)을
+        # 이어받는다 — 대기 중의 정상 커밋·pushState·popup 을 놓치지 않는다. 창 예산은 여기(창 시작)부터 그대로.
+        pre = self.__dict__.get("_main_pre")
+        self._main_pre = None
+        dialogs0 = pre.dialogs0 if pre is not None else len(self.__dict__.get("_dialogs") or [])
+        popups0 = pre.popups0 if pre is not None else len(popups)
         self._late_signal = ""
         # 관계 탭(opener·이 탭이 연 팝업)의 이동은 창 안 근거가 아니다 — 듣기를 끝낸다(기준의 유예 이후와 같음).
         self._unwatch_related()
@@ -5139,9 +5495,10 @@ class ActionDispatcher:
 
         top_frame = getattr(top, "main_frame", None)
         target_frame = frame_ctx if frame_ctx is not None else top_frame
-        statuses = _LateDocStatus(top)
-        watch = _new_watch()
-        st: Dict[str, Any] = {"world": None, "top_cdp": None, "base": None, "top_base": None, "hist0": None}
+        statuses = pre.statuses if pre is not None else _LateDocStatus(top)
+        watch = pre.watch if pre is not None and pre.watch is not None else _new_watch()
+        st: Dict[str, Any] = pre.st if pre is not None else \
+            {"world": None, "top_cdp": None, "base": None, "top_base": None, "hist0": None}
 
         async def _setup() -> None:
             # 기준(창 시작): 대상 문서·최상위 문서·이력(대상 요소 상태는 읽지 않는다 — R3). 못 읽은 부분은 다음 주기에
@@ -5263,13 +5620,15 @@ class ActionDispatcher:
                 extra = max(0, ow.action_opens - len(popups))
                 after.page_count = max(after.page_count, (before.page_count or 1) + len(popups) + extra)
                 self._late_signal = f"new_tab: {before.page_count or 1} -> {after.page_count}"
-        elif outcome == "none":
+        elif outcome == "none" or (outcome == "purpose" and pre is not None):
             # 창에서 새로 붙은 다이얼로그·popup 은 근거가 아니다 — 실패 봉투를 창 진입 전(기준)과 같게 둔다.
+            # WS-106: 귀속 대기 중에 뜬 dialog 도 같다(목적 신호로 끝나도 승격하지 않는다).
             dialogs = self.__dict__.get("_dialogs")
             if isinstance(dialogs, list):
                 del dialogs[dialogs0:]
-            del popups[popups0:]
-            self.last_late_deadline = tail_deadline
+            if outcome == "none":
+                del popups[popups0:]
+                self.last_late_deadline = tail_deadline
         self._late_outcome = outcome
         return after, root_after
 
@@ -5284,6 +5643,11 @@ class ActionDispatcher:
         root_after: Any,
     ) -> PostConditionResult:
         """[3] 사후조건 판정 — 대상 문서·최상위 귀속·바깥 효과(WS-48 분해)."""
+        late = self.__dict__.get("_late_outcome")
+        if self.__dict__.get("_main_rejected") and late != "effect":
+            # WS-106 (#294): 귀속이 기각한 즉시 약한 변화(자발 text/dom)는 창 뒤 판정에서도 효과가 아니다 — 창 첫 주기 목적
+            # 신호("purpose")로 끝나면 _retry_unsatisfied 의 목적 신호만 인정한다(목적과 효과 분리, 레시피 기대 신호에도 없음).
+            after = replace(after, text_signature=before.text_signature, dom_node_count=before.dom_node_count)
         post = verify_post_condition(
             before,
             after,
@@ -5296,7 +5660,7 @@ class ActionDispatcher:
         late = self.__dict__.get("_late_outcome")
         if late == "none":
             # WS-97 v3: 늦은 효과 창이 강한 근거 없이 끝났다 — 마지막 스냅샷의 글자·노드 변화, 바깥 효과(다이얼로그·관계 탭·
-            # 최상위 약한 변화)로도 성공하지 않는다(창 진입 전 즉시 판정은 기준 그대로 — #294).
+            # 최상위 약한 변화)로도 성공하지 않는다(창 진입 전 즉시 판정의 주 문서 약한 변화는 WS-106 귀속을 거쳤다 — #294).
             return PostConditionResult(
                 satisfied=False,
                 signals=[s for s in post.signals if s.startswith("focus_moved")],

@@ -879,19 +879,20 @@ async def test_immediate_dialog_is_still_an_effect_before_window(site):
     assert any(x.startswith("dialog_opened") for x in r["data"]["signals"]), r["data"]
 
 
-def test_window_entry_condition_is_base_bytes():
-    """창 진입 조건(효과 0 일 때만)과 즉시 판정 코드는 기준(268ebf2)과 같은 줄이다 — 창 호출부만 바뀌었다."""
-    import inspect
-
-    src = inspect.getsource(dmod.ActionDispatcher._observe_element_effect)
-    head, _, _ = src.partition("await self._late_effect_window(")
-    assert "if not popups and action is ActionType.CLICK and not self._nav_info.get(\"nav_committed\") \\\n" \
-           "                and not self.__dict__.get(\"_related_navs\"):" in head
-    assert "if not verify_post_condition(before, after).satisfied and not (\n" \
-           "                self._effect_beyond_target(root_before, root_after, weak_ok=True)\n" \
-           "            ):" in head
-    assert "_main_rec" not in inspect.getsource(dmod.ActionDispatcher)  # 주 프레임 기록기 없음(v3)
-    assert "if (n && n.nodeType === 11 && n.host)" not in dmod._TOP_RECORDER_ARM_JS  # 기록기 JS 는 기준 그대로
+@pytest.mark.parametrize("fx,entered,attributed", [("f5", 1, False), ("f0", 0, True), ("f0b", 0, False),
+                                                    ("imm-alert", 0, False), ("f3a", 0, False)])
+async def test_window_entry_paths(site, fx, entered, attributed):
+    """WS-106 (#294) 으로 바뀐 진입 경로(예전 소스 단정 test_window_entry_condition_is_base_bytes 를 경로별 동작으로 교체 — 리뷰
+    ws106 P1): 효과 0(⑤)만 창에 들어가고, 즉시 약한 효과(⓪)는 주 문서 귀속을 한 번 거쳐 인정되면 창에 들어가지 않으며, 새 탭(⓪b)·
+    즉시 dialog·문서 커밋(③a)은 귀속 판독 없이 창에도 들어가지 않는다. 프레임 기록기 JS 는 기준 그대로."""
+    async with _server() as s:
+        n = _spy_window(s)
+        r = await run_fx(s, site["base"], fx, think=0.5)
+        attr = s._dispatcher.__dict__.get("_main_attribution")
+    assert len(n) == entered, (fx, len(n), r.get("data"))
+    assert (attr is not None) is attributed, (fx, attr)
+    assert r["success"] is (fx != "f5"), r
+    assert "if (n && n.nodeType === 11 && n.host)" not in dmod._TOP_RECORDER_ARM_JS  # 프레임 기록기 JS 는 기준 그대로
 
 
 # ------------------------------------------------------------------ 문구

@@ -18,6 +18,7 @@ from test_nav_settle import (  # noqa: F401 - 픽스처·헬퍼 재사용
     _click,
     _element,
     _listener_counts,
+    _settle_baseline,
     requires_chromium,
     server,
 )
@@ -220,6 +221,7 @@ async def test_on_creates_nav_watch_for_click_and_press_key(server, monkeypatch)
     monkeypatch.setattr(dmod, "_NavWatch", Spy)
     async with async_playwright() as pw:
         b, page, engine, d = await _open(pw, server + "/?d=0", nav_settle=True)
+        await _settle_baseline(d)  # WS-106: 기준선이 짧으면 0.3초 관찰 전 늦은 창 기준(_NavWatch 하나 더)을 잡는다
         await _click(engine, page, d, "더하기")
         await page.focus("#q")
         await d.dispatch(ActionType.PRESS_KEY, {"key": "a"})
