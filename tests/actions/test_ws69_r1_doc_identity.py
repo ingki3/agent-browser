@@ -197,7 +197,8 @@ _CLOCK_RESOLUTION_S = time.get_clock_info("monotonic").resolution
 def _probe_read(monkeypatch, server: str, *, pause_s: float = 0.0) -> dict:
     """원래 판독(`_bounded_ready_state`·`_main_ready_state`)과 커밋 계수기를 감싸 원인을 기록한다(시험 안에서만).
 
-    기록: 판독 호출 수, 진입(enter_s)·반환(leave_s) 잔여, 반환값, 내부 판독 취소 여부와 **취소를 받은 순간의 잔여**(cancel_s).
+    기록: 판독 호출 수, 진입(enter_s)·반환(leave_s) 잔여, 반환값, 내부 판독 취소 여부와 **첫 취소 요청 시점의
+    잔여**(cancel_s) — 판독 안 정리가 끝나 예외가 전파된 시점(cancel_done_s)과 따로 잰다.
 
     pause_s 는 원래 판독 **직전** 정지(부하로 루프가 멈춘 상황의 결정적 재현) — 0 이면 정지 없음.
     """
@@ -237,11 +238,20 @@ def _probe_read(monkeypatch, server: str, *, pause_s: float = 0.0) -> dict:
         return value
 
     async def spy_main(self, page):  # noqa: ANN001
+        # 원래 판독은 자식 태스크로 돌리고 shield 너머로 기다린다 — 이 태스크에 온 취소 **요청**은 판독 안 정리(예:
+        # page.evaluate 가 취소 뒤 정리하고 다시 던짐)를 기다리지 않고 곧바로 여기서 보인다(R1 검증 P1).
+        read = asyncio.ensure_future(main_read(self, page))
         try:
-            return await main_read(self, page)
+            return await asyncio.shield(read)
         except asyncio.CancelledError:
-            rec["cancelled"] = True  # 내부 판독이 실제로 취소됐다
-            rec["cancel_s"] = left[0]()  # 취소를 받은 그 순간의 잔여 — 반환 시점이 아니다(R1 P1)
+            rec["cancel_s"] = left[0]()  # 첫 취소 요청 시점의 잔여 — 예외 전파·반환 시점이 아니다(R1 P1, R1 검증 P1)
+            me = asyncio.current_task()
+            assert me is not None
+            requests = me.cancelling()  # 바깥이 실제로 cancel() 을 불렀다(판독 자체 예외가 아님)
+            read.cancel()  # 판독에 취소를 넘기고 판독 안 정리가 끝날 때까지 기다린다(동작은 감싸기 전과 같음)
+            await asyncio.wait({read})
+            rec["cancel_done_s"] = left[0]()  # 실제 취소 전파(판독 종료) 시점의 잔여 — 판정에 쓰지 않음
+            rec["cancelled"] = requests >= 1 and read.cancelled()  # 요청이 있었고 판독이 실제로 취소로 끝났다
             raise
 
     monkeypatch.setattr(ActionDispatcher, "_watch_document_commits", spy_watch)
@@ -277,8 +287,8 @@ def _assert_read_outcome(rec: dict, r, final: str) -> None:  # noqa: ANN001
         assert _is_shape_a(r, final), (rec, r.error_code, r.data)
     elif rec["ready"] is None and (rec["enter_s"] <= 0
                                    or (rec["cancelled"] and rec["cancel_s"] <= _CLOCK_RESOLUTION_S)):
-        # 진입 때 이미 마감이 지났거나, 내부 판독이 **취소를 받은 순간** 마감에 닿아 있었다 — 반환 시점은 보지 않는다
-        # (조기 취소 뒤 정리만 늦어도 반환 잔여는 음수가 된다, R1 P1).
+        # 진입 때 이미 마감이 지났거나, 내부 판독의 **첫 취소 요청 시점**에 마감에 닿아 있었다 — 반환·예외 전파
+        # 시점은 보지 않는다(조기 취소 뒤 정리만 늦어도 — 판독 밖이든 안이든 — 그 잔여는 음수가 된다, R1 P1·검증 P1).
         assert _is_shape_b(r), (rec, r.error_code, r.error_message, r.data)  # 예산 소진 — 의도된 보수 실패
     else:
         raise AssertionError(f"판독 원인이 예산 소진이 아닌데 부분 성공이 아니다: {rec} {r.error_code} {r.data}")
@@ -352,21 +362,48 @@ def _hanging_read(monkeypatch) -> None:  # noqa: ANN001
     monkeypatch.setattr(ActionDispatcher, "_main_ready_state", hang)
 
 
-@pytest.mark.parametrize("late", [False, True], ids=["early", "earlyLate"])
+def _hanging_browser_read(monkeypatch, cleanup) -> None:  # noqa: ANN001
+    """실제 판독(`_main_ready_state` → `page.evaluate`)은 그대로 두고 브라우저 판독만 끝나지 않게 한다. 취소를 받으면
+    **판독 안에서** cleanup() 초만큼 정리한 뒤 다시 던진다(R1 검증 P1 — 정리가 판독 안에 있으면 예외 전파 시각은
+    취소 시각보다 늦다). 다른 evaluate 는 원래대로."""
+    from playwright.async_api import Page
+
+    original = Page.evaluate
+
+    async def evaluate(self, expression, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003
+        if expression != "document.readyState":
+            return await original(self, expression, *args, **kwargs)
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await asyncio.sleep(cleanup())
+            raise
+
+    monkeypatch.setattr(Page, "evaluate", evaluate)
+
+
+@pytest.mark.parametrize("cleanup", ["none", "outer", "inner"], ids=["early", "earlyLate", "earlyInner"])
 @pytest.mark.parametrize("path", ["/poll", "/spa"])
-async def test_oracle_rejects_read_cancelled_before_deadline(server, path, late, monkeypatch):
-    """마감 전 조기 취소 — 반환을 마감 뒤로 늦춰도(earlyLate) 소진이 아니다. 취소 **시점** 잔여로 판단한다(R1 P1)."""
+async def test_oracle_rejects_read_cancelled_before_deadline(server, path, cleanup, monkeypatch):
+    """마감 전 조기 취소 — 취소 뒤 정리가 판독 밖(earlyLate)이든 판독 안(earlyInner)이든 반환을 마감 뒤로 늦춰도
+    소진이 아니다. 예외 전파 시각이 아니라 **첫 취소 요청 시점** 잔여로 판단한다(R1 P1, R1 검증 P1)."""
     from actions import ActionDispatcher
 
-    _hanging_read(monkeypatch)
+    end: list = [None]
+    if cleanup == "inner":
+        loop_time = asyncio.get_running_loop().time
+        _hanging_browser_read(monkeypatch, lambda: end[0] - loop_time() + 0.06)  # 판독 안 정리로 마감 너머까지
+    else:
+        _hanging_read(monkeypatch)
 
     async def cut_short(self, page, deadline, loop):  # noqa: ANN001
         budget = deadline - loop.time()
         assert budget > 0.2, budget  # 여유 대조와 같은 조건 — 조기 취소가 마감보다 확실히 앞선다
+        end[0] = deadline
         try:
             return await asyncio.wait_for(self._main_ready_state(page), budget / 4)
         except TimeoutError:
-            if late:
+            if cleanup == "outer":
                 await asyncio.sleep(deadline - loop.time() + 0.06)  # 취소 뒤 반환만 마감 너머로
             return None
 
@@ -376,21 +413,30 @@ async def test_oracle_rejects_read_cancelled_before_deadline(server, path, late,
     r, final = await _run(server + path, "networkidle", timeout_ms=1200)
     _assert_same_document_evidence(rec, r, final, server + _FINAL[path])
     assert rec["enter_s"] > 0 and rec["cancelled"] and rec["ready"] is None, rec
-    assert (rec["leave_s"] <= 0) is late, rec  # earlyLate 는 반환 잔여만 보면 소진처럼 보인다
+    assert (rec["leave_s"] <= 0) is (cleanup != "none"), rec  # 반환 잔여만 보면 소진처럼 보인다
+    if cleanup == "inner":
+        assert rec["cancel_done_s"] <= 0 < rec["cancel_s"], rec  # 전파는 마감 뒤, 첫 취소 요청은 마감 전
     assert _is_shape_b(r), (rec, r.error_code, r.error_message, r.data)  # 응답 모양도 (b) 그대로
     with pytest.raises(AssertionError, match="예산 소진이 아닌데"):
         _assert_read_outcome(rec, r, final)
 
 
+@pytest.mark.parametrize("cleanup", ["none", "inner"], ids=["deadline", "deadlineInner"])
 @pytest.mark.parametrize("path", ["/poll", "/spa"])
-async def test_oracle_accepts_read_cancelled_at_deadline(server, path, monkeypatch):
-    """대조 — 원래 대기가 끝나지 않는 판독을 마감에 실제로 취소하면 (b) 를 받는다."""
-    _hanging_read(monkeypatch)
+async def test_oracle_accepts_read_cancelled_at_deadline(server, path, cleanup, monkeypatch):
+    """대조 — 원래 대기가 끝나지 않는 판독을 마감에 실제로 취소하면 (b) 를 받는다. 판독 안 정리(75ms)가 있어도
+    (deadlineInner) 첫 취소 요청이 마감에 닿아 있으므로 받는다(R1 검증 P1 의 genuine)."""
+    if cleanup == "inner":
+        _hanging_browser_read(monkeypatch, lambda: 0.075)
+    else:
+        _hanging_read(monkeypatch)
     rec = _probe_read(monkeypatch, server)
     _stage_two_times_out_early(monkeypatch, rec)
     r, final = await _run(server + path, "networkidle", timeout_ms=1200)
     _assert_same_document_evidence(rec, r, final, server + _FINAL[path])
     assert rec["enter_s"] > 0 and rec["cancelled"] and rec["ready"] is None and rec["leave_s"] <= 0, rec
+    if cleanup == "inner":
+        assert rec["cancel_done_s"] < -0.05, rec  # 정리가 실제로 판독 안에서 일어났다
     _assert_read_outcome(rec, r, final)
 
 
