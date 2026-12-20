@@ -49,6 +49,8 @@ _FAST = ("<p id=c>0</p><script>window.ticks=0;setInterval(()=>{document.getEleme
 _GAP = ("<button onclick=\"setTimeout(()=>{%s},%d)\">Go</button><p id=c>0</p>"
         "<script>window.tick=()=>{c.textContent=String(performance.now())};document.addEventListener('mousedown',"
         "()=>{setTimeout(window.tick,20);setTimeout(window.tick,480)},true)</script>")
+#: 클릭 전에 단 한 번 바뀌고 끝나는 별도 노드(검증 r0 P2 oldmenu·oldfocus·oldshadow — 기록 장착 뒤가 되게 350ms) — 조용하지 않지만 자발 노드는 #c 뿐.
+_NOISE = "<p id=c>0</p><script>setTimeout(()=>{document.getElementById('c').textContent='finished'},350)</script>"
 
 PAGES: Dict[str, str] = {
     # 정상 클릭(⓪·⓪b·토글·목록 추가·글자 없는 노드 추가·표시 전환·열린 shadow)
@@ -140,6 +142,36 @@ PAGES: Dict[str, str] = {
     "t": "<h1>새 탭 대상</h1>",
     "done": "<h1>예약이 확정되었습니다</h1>",
 }
+
+
+#: R1 (검증 r0) 반례 — 속성 안 JS 문자열은 백틱.
+PAGES.update({
+    # P1: 같은 slot 이 자식 하위 트리(div>b)를 갈아 끼우고 그 아래 b 에 글자를 쓰는 광고 — 하위 트리 전체가 자발 부모 몫
+    "nested": ("<div id=slot></div><button>Go</button><script>window.ticks=0;let n=0;setInterval(()=>{"
+               "slot.innerHTML='<div><b id=c></b></div>';document.getElementById('c').textContent='ad'+(++n);"
+               "window.ticks++},100)</script>"),
+    # P1: 광고 + pointerenter 로 별도 Label 에 CSS 규칙 없는 class — 보이는 것이 바뀌지 않는 속성은 효과가 아니다
+    "ad-mark": _AD100 + '<span id=m>Label</span><button onpointerenter="m.classList.add(`tracking`)">Go</button>',
+    # P1: 장착 뒤(160ms) 생긴 열린 shadow 광고 — 처음 본 root 의 과거를 조용했다고 보지 않는다
+    "lazy": ("<button>Go</button><div id=host></div><script>window.ticks=0;setTimeout(()=>{const sr=host.attachShadow("
+             "{mode:'open'});sr.innerHTML='<p>0</p>';let i=0;setInterval(()=>{sr.firstChild.textContent='ad'+(++i);"
+             "window.ticks++},70)},160)</script>"),
+    # P2: 클릭 전에 한 번만 바뀐 별도 노드(#c) + 진짜 표시 효과 — 버튼 조상 class·:focus-within·기존 host 의 새 root
+    "old-menu": _NOISE + ("<style>#panel:not(.expanded) #m{display:none}</style><section id=panel>"
+                          '<button onclick="panel.classList.add(`expanded`)">Go</button><div id=m>Result</div></section>'),
+    "old-focus": _NOISE + ("<style>section:not(:focus-within) #m{display:none}</style><section><button>Go</button>"
+                           "<div id=m>Result</div></section>"),
+    "old-shadow": _NOISE + ('<div id=host></div><button onclick="host.attachShadow({mode:`open`}).innerHTML='
+                            '`<span>Result</span>`">Go</button>'),
+    # P1 취소: 450ms 뒤 replaceState 만 — 창 근거가 아니다(기준 E_TIMEOUT)
+    "stale": '<button onclick="setTimeout(()=>history.replaceState({},``,`/done`),450)">Go</button>',
+    # P2 dialog(검증 r0 mixed·alarm 의 시각 그대로): 380ms alert + 450ms pushState / 즉시 진짜 글자(장착 뒤 붙인 열린 root 안 — 관찰 길이가 짧아 300ms 관찰을 탄다) + 300ms alert
+    "gap-alert-push": _GAP % ("alert(`늦은 알림`);window.alerted=1", 380) + (
+        "<script>document.addEventListener('mousedown',()=>setTimeout(()=>history.pushState({},'','/done'),450),true)"
+        "</script>"),
+    "alarm": ('<div id=host></div><button onclick="host.shadowRoot.firstChild.textContent=`done`;'
+              'setTimeout(()=>{alert(`later`);window.alerted=1},300)">Go</button>'),
+})
 
 
 def _html(body: str) -> bytes:
@@ -350,7 +382,8 @@ async def test_open_shadow_mock_site_click_is_seen(site):
 # ------------------------------------------------------------------ 자발 페이지 위의 진짜 효과
 
 
-@pytest.mark.parametrize("page", ["ad-other", "ad-listadd", "ad-domadd", "ad-shadow-other", "ad-show-real"])
+@pytest.mark.parametrize("page", ["ad-other", "ad-listadd", "ad-domadd", "ad-shadow-other", "ad-show-real",
+                                  "ad-focuscss"])
 async def test_real_effect_outside_spontaneous_node_succeeds(site, page):
     """자발 노드 밖(다른 노드 글자·목록 추가·글자 없는 노드 추가·다른 shadow·hidden 해제)을 바꾼 진짜 효과는 성공."""
     async with _server() as s:
@@ -388,15 +421,18 @@ async def test_independent_strong_effect_is_not_attributed(site, page, signal):
 # ------------------------------------------------------------------ 열린 shadow·표시 전환·무관 속성·교체 광고: 자발 기각
 
 
-@pytest.mark.parametrize("page", ["ad-shadow", "ad-show", "ad-attr", "rotate", "ad-focuscss"])
+@pytest.mark.parametrize("page", ["ad-shadow", "ad-show", "ad-attr", "rotate", "nested", "ad-mark", "lazy"])
 async def test_spontaneous_variants_noop_click_fails(site, page):
     """무반응 클릭 + 열린 shadow 안 광고·스스로 깜빡이는 hidden·무관 속성(data-*·글자 없는 요소 class·aria-busy)·
-    매번 자식을 갈아 끼우는 광고(새 자식은 자발 부모 몫)·:focus-within 표시(기록 밖 변화 + 자발 페이지) — 모두 실패."""
+    매번 자식을 갈아 끼우는 광고(새 자식은 자발 부모 몫)·R1: 자식 하위 트리(div>b)를 갈아 끼우고 손자에 글자를 쓰는 광고·
+    pointerenter 로 별도 Label 에 붙는 CSS 없는 class(보이는 것 불변)·장착 뒤 생긴 열린 shadow 광고(처음 본 root 는 그때부터의
+    관찰 길이) — 모두 실패."""
     exercised = 0
+    reps = {"ad-show": 3, "nested": 2, "ad-mark": 2, "lazy": 2}.get(page, 1)
     async with _server() as s:
         # hidden 깜빡임은 액션 창에 짝수 번 들면 글자가 그대로다(즉시 약한 신호 없음 → 기준과 같은 창 실패) — 세 번 중 귀속 경로를 탄
         # 회차가 있어야 한다. 나머지 변형은 매 회차 탄다.
-        for _ in range(3 if page == "ad-show" else 1):
+        for _ in range(reps):
             r = await run(s, site, page)
             assert r["truth"]["ticks"] >= 2, r["truth"]
             _expect_rejected_failure(r)
@@ -404,10 +440,29 @@ async def test_spontaneous_variants_noop_click_fails(site, page):
             if a is None and page == "ad-show":
                 continue
             assert isinstance(a, dict) and a["effect"] == 0, a
-            if page == "rotate":
-                assert a["act"] >= 2 and a["spontaneous"] == a["act"], a  # 교체된 부모와 새 자식 모두 자발
+            if page in ("rotate", "nested"):
+                assert a["act"] >= 2 and a["spontaneous"] == a["act"], a  # 교체된 부모와 새 자식(손자까지) 모두 자발
             exercised += 1
-    assert exercised >= 1
+    assert exercised >= (1 if page == "ad-show" else reps)
+
+
+@pytest.mark.parametrize("page", ["old-menu", "old-focus", "old-shadow"])
+async def test_real_display_effect_on_non_quiet_page_succeeds(site, page):
+    """검증 r0 P2: 클릭 전에 별도 노드(#c)가 한 번 바뀐(조용하지 않은) 페이지에서 다른 노드의 진짜 표시 효과 — 버튼 조상 class 로
+    결과 표시·:focus-within 표시·기존 host 에 열린 root 추가 — 는 기준처럼 성공(기록 act=0 일괄 기각 금지)."""
+    async with _server() as s:
+        r = await run(s, site, page)
+        shown = await s._page.evaluate(
+            "() => [document.getElementById('m')?.checkVisibility(), host?.shadowRoot?.textContent]"
+            if page == "old-shadow" else "() => [document.getElementById('m').checkVisibility(), null]")
+        c = await s._page.evaluate("() => c.textContent")
+    assert c == "finished"  # 별도 노드는 클릭 전에 바뀌고 끝났다
+    assert shown[0] is True or shown[1] == "Result", shown
+    assert r["truth"]["hits"] == 1
+    assert r["success"] is True, (r.get("error_code"), r.get("error_message"), r["attr"])
+    assert r["window"] is None
+    a = r["attr"]
+    assert isinstance(a, dict) and a["quiet"] is False and a["effect"] >= 1, a
 
 
 # ------------------------------------------------------------------ 목적과 효과 분리
@@ -464,6 +519,9 @@ async def test_push_state_during_observation_wait_is_kept(site, rep):
     assert r["success"] is True, (r.get("error_code"), r.get("error_message"), r["attr"])
     assert r["window"] == "effect", r["window"]
     assert any(x.startswith("url_changed") and x.endswith("/done") for x in r["data"]["signals"]), r["data"]
+    from recipes.recorder import signal_kinds
+
+    assert signal_kinds(r["data"]["signals"]) == ["url_changed"], r["data"]  # 기각한 글자 변화는 기대 종류에 없다
 
 
 @pytest.mark.parametrize("page,signal", [("gap-nav", "url_changed"), ("gap-popup", "new_tab")])
@@ -492,6 +550,72 @@ async def test_late_dialog_or_text_during_observation_wait_is_not_promoted(site,
     assert r["window"] == "none", r["window"]
     assert r["error_message"] == _late_msg()
     assert "dialogs" not in (r.get("data") or {}), r["data"]
+
+
+async def test_dialog_during_observation_wait_is_not_attached_to_window_success(site):
+    """검증 r0 P2 'mixed': 관찰 대기 중 alert(클릭 150ms 뒤) + 450ms pushState — URL 로 성공은 정상이지만 대기 중 dialog 는
+    응답에 붙지 않고, 기각한 글자 변화도 신호 종류(레시피 기대)에 들어가지 않는다."""
+    from recipes.recorder import signal_kinds
+
+    async with _server() as s:
+        r = await _gap_click(s, site, "gap-alert-push")
+        alerted = await s._page.evaluate("() => window.alerted")
+    assert alerted == 1  # dialog 는 실제로 떴다(처리됨)
+    assert r["truth"]["path"] == "/done", r["truth"]
+    _expect_waited_and_rejected(r)
+    assert r["success"] is True and r["window"] == "effect", (r.get("error_code"), r["window"])
+    assert "dialogs" not in r["data"], r["data"]
+    assert signal_kinds(r["data"]["signals"]) == ["url_changed"], r["data"]["signals"]
+
+
+async def test_dialog_during_wait_after_accepted_attribution_is_not_attached(site):
+    """검증 r0 P2 'alarm': 즉시 진짜 글자 효과를 인정했어도(짧은 관찰 길이 → 300ms 관찰) 그 대기 중 뜬 alert 는 기준처럼 붙지
+    않는다. 효과는 기록 장착 뒤에 붙인 열린 root 안이라(R1 lazy 규칙) 관찰 대기가 결정적으로 일어난다."""
+    async with _server() as s:
+        await _nav(s, site, "alarm")
+        target = await _target(s)
+        await asyncio.sleep(0.4)  # 장착이 끝난 뒤
+        await s._page.evaluate("() => { host.attachShadow({mode: 'open'}).innerHTML = '<p>old</p>'; }")
+        r = await _click(s, target)
+        await asyncio.sleep(0.1)
+        alerted = await s._page.evaluate("() => window.alerted")
+    assert alerted == 1
+    a = r["attr"]
+    assert isinstance(a, dict) and a["effect"] >= 1 and a["post_ms"] + 5 >= dmod.TOP_SPONTANEOUS_WINDOW_MS, a
+    assert r["success"] is True and r["window"] is None, (r.get("error_code"), r["window"])
+    assert "dialogs" not in r["data"], r["data"]
+    assert not any(str(x).startswith("dialog_opened") for x in r["data"]["signals"]), r["data"]
+
+
+async def test_cancelled_click_does_not_leak_window_baseline(site):
+    """검증 r0 P1 'cancel': 300ms 관찰 중 호출을 취소하면 그 호출의 창 기준(문서·이력·응답 감시)이 닫힌다 — 다른 문서의 다음
+    click(450ms replaceState 만 = 창 근거 아님)은 대조처럼 E_TIMEOUT 이다(옛 loader 와 비교해 url_changed 성공 금지)."""
+    import contextlib
+
+    async with _server() as s:
+        disp = s._dispatcher  # noqa: SLF001
+        await _nav(s, site, "f0")
+        await disp._arm_main_recorder()  # noqa: SLF001 — 짧은 기준선 → 인정 쪽이면 300ms 관찰 대기
+        task = asyncio.create_task(call(s, "click", {"selector": "button"}))
+        for _ in range(400):
+            await asyncio.sleep(0.005)
+            if task.done() or (disp.__dict__.get("_main_pre") is not None and disp.__dict__.get("_main_attribution")):
+                break
+        assert not task.done()
+        assert disp.__dict__.get("_main_pre") is not None  # 관찰 대기 중 — 창 기준을 잡아 둔 상태에서 취소한다
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0.05)
+        assert disp.__dict__.get("_main_pre") is None
+        for _ in range(2):
+            await _nav(s, site, "stale")
+            await asyncio.sleep(0.6)
+            r = await _click(s, {"selector": "button"})
+            assert r["truth"]["path"] == "/done", r["truth"]  # replaceState 는 실제로 일어났다
+            assert r["truth"]["hits"] == 1
+            assert r["success"] is False and r["error_code"] == "E_TIMEOUT", (r.get("data"), r["window"])
+            assert r["window"] == "none", r["window"]
 
 
 # ------------------------------------------------------------------ 기준선 짧음·충분함

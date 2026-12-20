@@ -1431,17 +1431,24 @@ _MAIN_RECORDER_TIMEOUT_S = 1.0
 
 #: WS-106 (#294, 확정 권고 1): 주 문서 변화 기록기. 페이지가 보지도 바꾸지도 못하는 **격리 world** 에 산다(주 world 전역·
 #: MutationObserver 생성자를 쓰지 않는다). 노드마다 변화 시각을 모으는 것은 프레임 쪽(_TOP_RECORDER_ARM_JS)과 같고, 더해서
-#: * 열린 shadow root 안 변화(capture_state 의 글자 범위와 같게) — 장착·시작·판독 때 새 root 를 찾아 함께 관찰한다.
-#: * 표시 전환 — hidden·open 의 있음/없음이 바뀐 경우, style·class 는 글자가 있고 포인터·포커스 줄기 밖인 요소만(마우스
-#:   올림·포커스 표시 같은 무관 속성 변경을 효과로 세지 않는다). 그 밖의 속성(data-*·aria-*)은 기록하지 않는다.
-#: * 새 자식의 출생 부모·시각 — 클릭 뒤 자발 부모 아래 태어난 자식(매번 자식을 갈아 끼우는 광고)은 자발 부모 몫이다.
+#: * 열린 shadow root 안 변화(capture_state 의 글자 범위와 같게) — 장착·시작·판독 때 새 root 를 찾아 함께 관찰한다. R1(검증 r0
+#:   P1 lazy): root 마다 처음 본 시각을 둔다 — 장착 뒤에 처음 본 root 안의 노드는 그때부터만 관찰했으므로 기준선이 그만큼
+#:   짧다(사후 관찰로 자발 재변화를 확인한다). 클릭 시작 뒤 처음 본 root(기존 host 에 붙은 새 root)는 그 host 의 변화다.
+#: * 표시 전환 — R1(검증 r0 P1 mark·P2 old*): 속성 변경 자체는 효과로 세지 않는다. 클릭 시작 때 '글자 있는 요소' 의 보임 여부
+#:   (checkVisibility)를 적어 두고 첫 판독에서 달라진 요소만 효과 근거로 센다(조상 class·:focus-within·hidden 해제 모두). 속성
+#:   변경 시각(hidden·open·style·class)은 그 요소와 자손의 보임 변화가 자발인지 가르는 데만 쓴다.
+#: * 새 자식의 출생 부모·시각 — 클릭 뒤 자발 부모 아래 태어난 하위 트리 **전체**(R1 검증 r0 P1 nested: div>b 의 b 까지)는
+#:   자발 부모 몫이다.
+#: 기록 상한(_LIMIT)에 닿으면 문서에서 떨어진 노드의 기록을 먼저 치우고, 그래도 넘치면 overflow(귀속 불가).
 _MAIN_RECORDER_ARM_JS = """(() => {
   const g = globalThis;
   const prev = g.__abMainRec;
   if (prev && prev.obs) prev.obs.disconnect();
   const OPTS = { subtree: true, childList: true, characterData: true, attributes: true,
                  attributeFilter: ['hidden', 'open', 'style', 'class'], attributeOldValue: true };
+  const LIMIT = 5000;
   const ids = new WeakMap();
+  const refs = new Map();
   let seq = 0;
   const elOf = (n) => {
     let d = 0;
@@ -1453,48 +1460,78 @@ _MAIN_RECORDER_ARM_JS = """(() => {
     if (!n) return 0;
     let k = ids.get(n);
     if (!k) { k = ++seq; ids.set(n, k); }
+    if (!refs.has(k)) refs.set(k, new WeakRef(n));
     return k;
   };
-  const rec = { times: new Map(), born: new Map(), overflow: false, armed: performance.now() };
-  const counts = (m) => {
-    if (m.type !== 'attributes') return true;
-    const t = m.target, a = m.attributeName;
-    if (a === 'hidden' || a === 'open') return (m.oldValue === null) !== !t.hasAttribute(a);
-    if (m.oldValue === t.getAttribute(a)) return false;
-    let hot = true;
-    try {
-      const act = document.activeElement;
-      hot = t.matches(':hover') || (act !== null && t.contains(act));
-    } catch (e) { hot = true; }
-    return !hot && !!(t.textContent || '').trim();
+  const rec = { times: new Map(), atimes: new Map(), born: new Map(), seen: new Map(), roots: new WeakMap(),
+                overflow: false, armed: performance.now(), vis: null, visChanged: null };
+  const sweep = () => {
+    for (const [k, w] of refs) {
+      const e = w.deref();
+      if (e && e.isConnected) continue;
+      refs.delete(k); rec.times.delete(k); rec.atimes.delete(k); rec.born.delete(k); rec.seen.delete(k);
+    }
   };
-  const note = (k, t) => {
-    let arr = rec.times.get(k);
+  const full = (m) => {
+    if (rec.overflow) return true;
+    if (m.size < LIMIT && refs.size < 4 * LIMIT) return false;
+    sweep();
+    if (m.size < LIMIT && refs.size < 4 * LIMIT) return false;
+    rec.overflow = true;
+    return true;
+  };
+  const rootSeen = (n) => {
+    let r = null;
+    try { r = n.getRootNode(); } catch (e) { r = null; }
+    if (!r || r === document) return rec.armed;
+    const t = rec.roots.get(r);
+    return t === undefined ? rec.armed : t;
+  };
+  const note = (m, k, t, n) => {
+    let arr = m.get(k);
     if (!arr) {
-      if (rec.times.size >= 5000) { rec.overflow = true; return; }
-      arr = []; rec.times.set(k, arr);
+      if (full(m)) return;
+      arr = []; m.set(k, arr);
     }
     if (arr.length < 32) arr.push(t); else arr[31] = t;
+    if (!rec.seen.has(k)) rec.seen.set(k, rootSeen(n));
+  };
+  const bear = (a, k, t) => {
+    if (full(rec.born)) return false;
+    rec.born.set(key(a), [k, t]);
+    return true;
   };
   const push = (list) => {
     const t = performance.now();
     for (const m of list) {
-      if (!counts(m)) continue;
-      const k = key(m.target);
-      note(k, t);
+      const n = m.target;
+      if (m.type === 'attributes') {
+        if (m.oldValue === n.getAttribute(m.attributeName)) continue;
+        const ak = key(n);
+        if (ak) note(rec.atimes, ak, t, n);
+        continue;
+      }
+      const k = key(n);
+      if (!k) continue;
+      note(rec.times, k, t, n);
       if (m.type !== 'childList') continue;
       for (const a of m.addedNodes) {
         if (a.nodeType !== 1) continue;
-        if (rec.born.size >= 5000) { rec.overflow = true; break; }
-        rec.born.set(key(a), [k, t]);
+        if (!bear(a, k, t)) break;
+        let all = [];
+        try { all = a.querySelectorAll('*'); } catch (e) { all = []; }
+        let ok = true;
+        for (const d of all) { if (!bear(d, k, t)) { ok = false; break; } }
+        if (!ok) break;
       }
     }
   };
   const obs = new MutationObserver(push);
-  const seen = new WeakSet();
-  const scan = () => {
+  const seenRoots = new WeakSet();
+  const scan = (phase) => {
     const stack = [document];
     let guard = 0;
+    const t = performance.now();
     while (stack.length && guard++ < 500) {
       const root = stack.pop();
       let all;
@@ -1503,41 +1540,99 @@ _MAIN_RECORDER_ARM_JS = """(() => {
         const sr = n.shadowRoot;
         if (!sr) continue;
         stack.push(sr);
-        if (!seen.has(sr)) { seen.add(sr); obs.observe(sr, OPTS); }
+        if (seenRoots.has(sr)) continue;
+        seenRoots.add(sr);
+        obs.observe(sr, OPTS);
+        rec.roots.set(sr, phase === 'arm' ? rec.armed : t);
+        if (phase === 'read') {
+          const hk = key(n);
+          if (hk) note(rec.times, hk, t, n);
+        }
       }
     }
   };
+  const visOf = (e) => {
+    try { return e.checkVisibility ? e.checkVisibility({ visibilityProperty: true }) : true; } catch (x) { return true; }
+  };
+  const snap = () => {
+    rec.vis = null;
+    rec.visChanged = null;
+    const parents = new Set();
+    const stack = [document];
+    let guard = 0, texts = 0;
+    while (stack.length && guard++ < 500) {
+      const root = stack.pop();
+      let w;
+      try { w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT); } catch (e) { continue; }
+      let tn;
+      while ((tn = w.nextNode())) {
+        if (++texts > 4 * LIMIT) return;
+        const p = tn.parentElement;
+        if (!p || parents.has(p) || !(tn.nodeValue || '').trim()) continue;
+        const tag = p.tagName;
+        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') continue;
+        parents.add(p);
+        if (parents.size > LIMIT) return;
+      }
+      let all;
+      try { all = root.querySelectorAll('*'); } catch (e) { continue; }
+      for (const n of all) if (n.shadowRoot) stack.push(n.shadowRoot);
+    }
+    const out = [];
+    for (const p of parents) out.push([p, visOf(p)]);
+    rec.vis = out;
+  };
   obs.observe(document, OPTS);
-  scan();
-  rec.obs = obs; rec.push = push; rec.scan = scan;
+  scan('arm');
+  rec.obs = obs; rec.push = push; rec.scan = scan; rec.snap = snap; rec.visOf = visOf;
+  rec.ids = ids; rec.key = key; rec.rootSeen = rootSeen;
   g.__abMainRec = rec;
   return true;
 })()"""
 
-#: click 시작 시각(주 문서 기록기). 기록기가 없으면(새 문서·격리 world 재생성) null — 지금 장착하고 기준선 없이 판정한다.
+#: click 시작 시각(주 문서 기록기)과 '글자 있는 요소' 의 보임 여부 기록. 기록기가 없으면(새 문서·격리 world 재생성) null —
+#: 지금 장착하고(_MAIN_RECORDER_SNAP_JS 로 보임 여부도 적는다) 기준선 없이 판정한다.
 _MAIN_RECORDER_START_JS = """(() => {
   const r = globalThis.__abMainRec;
   if (!r) return null;
-  r.scan();
+  r.scan('start');
   r.push(r.obs.takeRecords());
+  r.snap();
   return performance.now();
+})()"""
+
+#: 시작 시각 없이 막 장착한 기록기에 보임 여부만 적는다.
+_MAIN_RECORDER_SNAP_JS = """(() => {
+  const r = globalThis.__abMainRec;
+  if (r) r.snap();
+  return true;
 })()"""
 
 #: 판독 식의 머리(시험이 판독 횟수를 센다). 뒤에 {"start", "end"} JSON 과 _MAIN_RECORDER_READ_TAIL 이 붙는다.
 _MAIN_RECORDER_READ_HEAD = "(() => { const ARGS = "
-#: 액션 창(start, end] 에서 바뀐 노드 중 창 밖(기준선·사후 창)에서도 바뀌었거나 그런 부모 아래 태어난 노드는 자발, 나머지는
-#: 효과. quiet = 창 밖 변화가 하나도 없다(기록 밖 변화 — CSS :focus-within 등 — 를 자발 페이지가 아닐 때만 허용하는 근거).
+#: 액션 창(start, end] 에서 바뀐 노드(+ 시작 때와 보임 여부가 달라진 글자 요소) 중 창 밖(기준선·사후 창)에서도 바뀌었거나 그런
+#: 부모 아래 태어난 노드, 또는 그 요소·조상의 표시 속성이 창 밖에서 바뀐 노드는 자발, 나머지는 효과. 보임 변화는 첫 판독(end 가
+#: 없을 때)에서만 재고 사후 판독은 그 목록을 다시 가른다. quiet = 창 밖 변화가 하나도 없다(기록 밖 변화를 자발 페이지가 아닐
+#: 때만 허용하는 근거). baseline_ms 는 효과 노드가 든 root 를 관찰한 길이 중 가장 긴 것(장착 뒤 처음 본 root 는 짧다).
 _MAIN_RECORDER_READ_TAIL = """;
   const r = globalThis.__abMainRec;
   if (!r) return null;
-  r.scan();
+  r.scan('read');
   r.push(r.obs.takeRecords());
   const now = performance.now();
   const end = ARGS.end === null ? now : ARGS.end;
   const start = ARGS.start === null ? r.armed : ARGS.start;
-  const inAct = new Set(), outside = new Set();
+  if (ARGS.end === null) {
+    const changed = [];
+    if (r.vis) for (const [e, v] of r.vis) { if (e.isConnected && r.visOf(e) !== v) changed.push(e); }
+    r.visChanged = changed;
+  }
+  const inAct = new Set(), outside = new Set(), aOut = new Set();
   for (const [k, arr] of r.times) {
     for (const t of arr) { if (t > start && t <= end) inAct.add(k); else outside.add(k); }
+  }
+  for (const [k, arr] of r.atimes) {
+    for (const t of arr) { if (!(t > start && t <= end)) aOut.add(k); }
   }
   const spont = (k) => {
     let d = 0;
@@ -1549,12 +1644,30 @@ _MAIN_RECORDER_READ_TAIL = """;
     }
     return false;
   };
-  let act = 0, sp = 0, effect = 0;
-  for (const k of inAct) { act++; if (spont(k)) sp++; else effect++; }
-  return { act: act, spontaneous: sp, effect: effect, quiet: outside.size === 0, overflow: r.overflow, end: end,
-           baseline_ms: Math.round(start - r.armed), post_ms: Math.round(now - end) };
+  const visSpont = (e) => {
+    let n = e, d = 0;
+    while (n && d++ < 256) {
+      const k = n.nodeType === 1 ? r.ids.get(n) : undefined;
+      if (k !== undefined && aOut.has(k)) return true;
+      n = n.nodeType === 11 ? n.host : n.parentNode;
+    }
+    return false;
+  };
+  const seenOf = (k) => { const s = r.seen.get(k); return s === undefined ? r.armed : s; };
+  let act = 0, sp = 0, effect = 0, vis = 0, longest = null;
+  const effectAt = (seen) => { effect++; const b = start - seen; longest = longest === null ? b : Math.max(longest, b); };
+  for (const k of inAct) { act++; if (spont(k)) sp++; else effectAt(seenOf(k)); }
+  for (const e of r.visChanged || []) {
+    const k = r.key(e);
+    if (inAct.has(k)) continue;
+    act++; vis++;
+    if (spont(k) || visSpont(e)) sp++; else effectAt(r.rootSeen(e));
+  }
+  const whole = start - r.armed;
+  const baseline = longest === null ? whole : Math.min(longest, whole);
+  return { act: act, spontaneous: sp, effect: effect, vis: vis, quiet: outside.size === 0 && aOut.size === 0,
+           overflow: r.overflow, end: end, baseline_ms: Math.round(baseline), post_ms: Math.round(now - end) };
 })()"""
-
 
 def _main_recorder_read_js(start: Optional[float], end: Optional[float]) -> str:
     """주 문서 기록기 판독 식(격리 world 에서 평가). start/end 는 performance.now 값 또는 None."""
@@ -4172,6 +4285,8 @@ class ActionDispatcher:
         self._main_attribution = None
         self._main_rejected = False
         self._main_start = None
+        # R1(검증 r0 P1 cancel): 창 기준(문서·이력·응답 감시)은 그 호출 몫이다 — 앞 호출이 취소·예외로 남긴 것은 닫고 버린다.
+        self._close_main_pre()
         self._late_t0 = time.monotonic()  # WS-97 B/02: 늦은 효과 창이 효과 없이 끝나면 서버 꼬리 상한의 기준(이 호출 시작)
         top_at_start = self._top_page()
         # WS-97 B/01: 액션 밖 팝업(타이머 광고 등)을 자발로 적도록 이 탭에 생성 기록을 단다(왕복 0).
@@ -4879,6 +4994,7 @@ class ActionDispatcher:
                 self._main_short = True
                 await asyncio.wait_for(self.isolated_eval(_MAIN_RECORDER_ARM_JS), _MAIN_RECORDER_TIMEOUT_S)
                 self._main_armed_mono = time.monotonic()
+                await asyncio.wait_for(self.isolated_eval(_MAIN_RECORDER_SNAP_JS), _MAIN_RECORDER_TIMEOUT_S)
             self._main_start = started if isinstance(started, (int, float)) else None
         except Exception:  # noqa: BLE001 — 기록 못 함: 판독도 실패해 귀속하지 않는다(효과 0 → 기존 창, fail-closed)
             pass
@@ -4900,6 +5016,10 @@ class ActionDispatcher:
         판독 불가·넘침은 인정하지 않는다. 판독 결과는 self._main_attribution(응답에 싣지 않는다)."""
         start = self.__dict__.get("_main_start")
         read: Any = None
+        # R1(검증 r0 P2 mixed·alarm): 즉시 판정 뒤(귀속 판독·관찰 대기 중)에 뜬 dialog 는 즉시 신호가 아니다 — 인정하면 떼고,
+        # 기각하면 창이 이 수부터 뗀다(창 안에서 뜬 dialog 는 창 규칙 그대로).
+        dialogs = self.__dict__.get("_dialogs")
+        n0 = len(dialogs) if isinstance(dialogs, list) else 0
         # 창 기준은 0.3초 관찰을 기다릴 때 그 **전에** 잡는다 — 그 사이 문서가 바뀌면(이동 중 판독 실패 포함) 창이 클릭 때
         # 문서를 기준으로 그 이동을 본다(리뷰 P1 대기 공백). 기준선이 짧을 것 같으면 판독 전에, 아니면 대기 직전에. 인정되면 닫는다.
         if self.__dict__.get("_main_short", True):
@@ -4920,8 +5040,13 @@ class ActionDispatcher:
         if isinstance(read, dict):
             self._main_attribution = read
         ok = _main_attributable(read)
+        pre = self.__dict__.get("_main_pre")
+        if pre is not None:
+            pre.dialogs0 = n0
         if ok:
             self._close_main_pre()
+            if isinstance(dialogs, list):
+                del dialogs[n0:]
         return ok
 
     async def _late_prepare(self, popups: List[Any]) -> _LatePre:
@@ -4949,6 +5074,9 @@ class ActionDispatcher:
             await asyncio.wait_for(read(), _MAIN_RECORDER_TIMEOUT_S)
         except Exception:  # noqa: BLE001 — 문서 교체 중·시간 초과: 창 시작에 다시(B2)
             pass
+        except BaseException:
+            pre.close()  # R1: 취소되면 감시를 남기지 않는다
+            raise
         if st["hist0"] is None:
             st["base"] = None  # 문서·이력 기준은 함께 — 이력 없이 문서만 잡지 않는다(창이 둘 다 다시 읽는다)
         return pre
@@ -5343,18 +5471,19 @@ class ActionDispatcher:
             immediate = verify_post_condition(before, after)
             # WS-106 (#294): 주 문서 click 의 즉시 효과가 약한 신호(text/dom)뿐이면 격리 world 기록으로 한 번 귀속한다 —
             # 자발 변화면 효과 0 으로 보고 아래 창으로 한 번만 넘긴다(재클릭·두 번째 귀속 없음). 강한·목적 신호는 귀속 안 함.
-            rejected = self._main_weak_only(immediate) and not await self._main_change_attributable(popups)
-            self._main_rejected = rejected
-            if rejected or (not immediate.satisfied and not (
-                self._effect_beyond_target(root_before, root_after, weak_ok=True)
-            )):
-                # WS-97 (#280): 한 번(150ms)이 아니라 LATE_EFFECT_WINDOW_MS 동안 150ms 주기로 다시 본다 — 효과 0 일 때만.
-                try:
+            # R1(검증 r0 P1 cancel): 귀속이 잡은 창 기준은 이 호출이 소비하거나 닫는다 — 취소·예외에서도(finally).
+            try:
+                rejected = self._main_weak_only(immediate) and not await self._main_change_attributable(popups)
+                self._main_rejected = rejected
+                if rejected or (not immediate.satisfied and not (
+                    self._effect_beyond_target(root_before, root_after, weak_ok=True)
+                )):
+                    # WS-97 (#280): 한 번(150ms)이 아니라 LATE_EFFECT_WINDOW_MS 동안 150ms 주기로 다시 본다 — 효과 0 일 때만.
                     after, root_after = await self._late_effect_window(
                         handle, before, after, root_before, root_after, popups
                     )
-                finally:
-                    self._close_main_pre()
+            finally:
+                self._close_main_pre()
         self._off_popup(_on_popup)
         # WS-26b: 이 액션이 연 새 탭 — dispatch() 가 코어 탭 id 로 바꿔 data 에 싣는다.
         self._opened_pages = list(popups)
@@ -5472,6 +5601,7 @@ class ActionDispatcher:
         pre = self.__dict__.get("_main_pre")
         self._main_pre = None
         dialogs0 = pre.dialogs0 if pre is not None else len(self.__dict__.get("_dialogs") or [])
+        dialogs_at_window = len(self.__dict__.get("_dialogs") or [])
         popups0 = pre.popups0 if pre is not None else len(popups)
         self._late_signal = ""
         # 관계 탭(opener·이 탭이 연 팝업)의 이동은 창 안 근거가 아니다 — 듣기를 끝낸다(기준의 유예 이후와 같음).
@@ -5604,6 +5734,11 @@ class ActionDispatcher:
             if watch is not None:
                 watch.close()
             statuses.close()
+        if outcome == "effect" and pre is not None:
+            # R1(검증 r0 P2 mixed): 귀속 관찰 대기 중(창 시작 전)에 뜬 dialog 는 창 근거와 함께 싣지 않는다.
+            dialogs = self.__dict__.get("_dialogs")
+            if isinstance(dialogs, list):
+                del dialogs[dialogs0:max(dialogs0, dialogs_at_window)]
         if outcome == "effect":
             try:
                 # R3: 창 뒤 스냅샷은 대상 요소 없이 찍고 대상 요소 칸은 창 진입 전 스냅샷 그대로 둔다 — 창 안에서 바뀐 대상
@@ -5644,9 +5779,10 @@ class ActionDispatcher:
     ) -> PostConditionResult:
         """[3] 사후조건 판정 — 대상 문서·최상위 귀속·바깥 효과(WS-48 분해)."""
         late = self.__dict__.get("_late_outcome")
-        if self.__dict__.get("_main_rejected") and late != "effect":
+        if self.__dict__.get("_main_rejected"):
             # WS-106 (#294): 귀속이 기각한 즉시 약한 변화(자발 text/dom)는 창 뒤 판정에서도 효과가 아니다 — 창 첫 주기 목적
             # 신호("purpose")로 끝나면 _retry_unsatisfied 의 목적 신호만 인정한다(목적과 효과 분리, 레시피 기대 신호에도 없음).
+            # R1(검증 r0 P2): 창이 근거(이동·새 탭)로 끝나도 같다 — 신호는 그 근거뿐(기각한 글자가 기대 종류에 들지 않는다).
             after = replace(after, text_signature=before.text_signature, dom_node_count=before.dom_node_count)
         post = verify_post_condition(
             before,
