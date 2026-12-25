@@ -6,8 +6,8 @@
 | :---                     | :---                   | :---   | :---          | :---         |
 | `*` Allow                | (신호 없음)            | 함     | 2             | 없음         |
 | AI 이름만 금지           | named_ai               | 함     | 2             | 진행 안내    |
-| `*` 금지                 | all_bots               | 안 함  | 1             | 확인 안내    |
-| `*` 금지 + AI 이름 금지  | all_bots_and_named_ai  | 안 함  | 1             | 확인 안내    |
+| `*` 금지                 | all_bots               | 안 함  | 1             | 요청 범위 안내 |
+| `*` 금지 + AI 이름 금지  | all_bots_and_named_ai  | 안 함  | 1             | 요청 범위 안내 |
 | 조회 불가(503)           | (신호 없음)            | 안 함  | 1             | 없음         |
 """
 from __future__ import annotations
@@ -57,4 +57,4 @@ async def test_retry_robots_condition_table(row):
             if scope == "named_ai":
                 assert "진행해도 됩니다" in robots_signal["user_request"]
             else:
-                assert "사용자 확인" in robots_signal["user_request"]
+                assert "사용자 요청 범위에서 진행" in robots_signal["user_request"]

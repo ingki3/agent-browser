@@ -683,7 +683,7 @@ _APPROVAL_STATUS = ("pending", "approved", "used", "denied", "revoked", "expired
 _REPLAY_STOP = ("page_changed", "not_ready", "target_not_found", "target_ambiguous", "approval_required",
                 "action_failed", "expect_mismatch", "manual_site")  # recipes.replay._Stop · recipes.keys found.reason
 #: interface.server_batch.REASONS 중 레시피 중단 사유(_REPLAY_STOP)에 없는 것(WS-73 data.batch.reason — 같음은 시험이 고정).
-_BATCH_STOP = ("human_control", "handoff", "challenge", "robots", "egress", "injection_suspected", "dialog", "navigated",
+_BATCH_STOP = ("human_control", "handoff", "challenge", "egress", "injection_suspected", "dialog", "navigated",
                "new_tab", "target_unverifiable", "target_new", "group_mismatch", "focus_failed", "time_limit")
 _PDF_REASONS = ("egress_unavailable", "user_agent_unavailable", "egress_blocked", "redirect_origin", "redirect_limit",
                 "content_encoding", "file_size_limit", "invalid_length", "not_pdf", "fetch_timeout", "fetch_failed",

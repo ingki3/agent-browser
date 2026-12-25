@@ -1105,7 +1105,7 @@
      "rule": "Disallow: /private",
      "scope": "all_bots",
      "user_fetch_agents_allowed": [],
-     "user_request": "이 경로는 robots.txt 가 `User-agent: *` 로 모든 봇을 막았습니다 — 사용자가 이 주소를 직접 줬더라도 robots 신호(note)를 알리고 사용자 확인을 받기 전에는 진행하지 마세요. 같은 사이트의 여러 페이지를 스스로 돌며 모으는 수집·반복 크롤은 하지 마세요."
+     "user_request": "robots.txt의 `User-agent: *` 금지는 사이트가 자동 접근을 원하지 않는다는 뜻입니다. 이 신호만으로 접속 차단 여부를 알 수는 없습니다. 다른 중단 사유가 없으면 사용자 요청 범위에서 진행하고 결과에 note를 그대로 한 줄로 알리세요. 같은 사이트의 여러 페이지를 스스로 돌며 모으는 수집·반복 크롤은 하지 마세요."
     },
     "url": "http://SITE_A/private"
    },
@@ -1153,7 +1153,7 @@
      "rule": "Disallow: /private",
      "scope": "all_bots",
      "user_fetch_agents_allowed": [],
-     "user_request": "이 경로는 robots.txt 가 `User-agent: *` 로 모든 봇을 막았습니다 — 사용자가 이 주소를 직접 줬더라도 robots 신호(note)를 알리고 사용자 확인을 받기 전에는 진행하지 마세요. 같은 사이트의 여러 페이지를 스스로 돌며 모으는 수집·반복 크롤은 하지 마세요."
+     "user_request": "robots.txt의 `User-agent: *` 금지는 사이트가 자동 접근을 원하지 않는다는 뜻입니다. 이 신호만으로 접속 차단 여부를 알 수는 없습니다. 다른 중단 사유가 없으면 사용자 요청 범위에서 진행하고 결과에 note를 그대로 한 줄로 알리세요. 같은 사이트의 여러 페이지를 스스로 돌며 모으는 수집·반복 크롤은 하지 마세요."
     }
    },
    "reobserve_required": false,
@@ -1187,7 +1187,7 @@
      "rule": "Disallow: /blocked",
      "scope": "all_bots",
      "user_fetch_agents_allowed": [],
-     "user_request": "이 경로는 robots.txt 가 `User-agent: *` 로 모든 봇을 막았습니다 — 사용자가 이 주소를 직접 줬더라도 robots 신호(note)를 알리고 사용자 확인을 받기 전에는 진행하지 마세요. 같은 사이트의 여러 페이지를 스스로 돌며 모으는 수집·반복 크롤은 하지 마세요."
+     "user_request": "robots.txt의 `User-agent: *` 금지는 사이트가 자동 접근을 원하지 않는다는 뜻입니다. 이 신호만으로 접속 차단 여부를 알 수는 없습니다. 다른 중단 사유가 없으면 사용자 요청 범위에서 진행하고 결과에 note를 그대로 한 줄로 알리세요. 같은 사이트의 여러 페이지를 스스로 돌며 모으는 수집·반복 크롤은 하지 마세요."
     },
     "url": "http://SITE_C/blocked"
    },

@@ -1,6 +1,6 @@
 """YouTube 영상 검색 서버 도구 `browser_youtube_search` (WS-49).
 
-YouTube 의 `/results` 는 robots `User-agent: *` 금지라 부르는 에이전트가 피한다. 영상 정보(영상 페이지)와
+YouTube 의 `/results` 는 robots `User-agent: *` 금지라 이 도구는 검색 결과 페이지 대신 공식 API 를 쓴다. 영상 정보(영상 페이지)와
 자막(부르는 에이전트의 별도 스킬)은 이미 되므로 비어 있는 **검색 하나**만 공식 YouTube Data API v3 로 채운다.
 
 * 키: 환경변수 `AGENT_BROWSER_YOUTUBE_API_KEY`(우선) 또는 keyring(service=`agent-browser-youtube`,
