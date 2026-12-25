@@ -370,6 +370,152 @@ async def test_right_to_left_document_full_page_mask(site, wire, scroll):
         assert png.count(LIME) == 0
 
 
+# -------------------------------------------------------------------------------------- 캡처 영역 = 클릭 화면 (R1)
+
+
+async def _click(w: Wire, x: float, y: float) -> None:
+    env, _ = await w.call(tool_name(ActionType.CLICK), x=int(x), y=int(y), epoch=w.backend._engine.epoch)
+    assert env["success"], env
+
+
+PRESSED = "[...document.querySelectorAll('[onclick]')].map(e => e.getAttribute('aria-pressed') === 'true')"
+
+
+@requires_chromium
+@pytest.mark.parametrize("at", [0, 1, 2])
+@pytest.mark.parametrize("direction", ["ltr", "rtl"])
+async def test_wide_document_pixels_are_the_clicked_viewport(site, wire, dpr2, direction, at):
+    """본문이 창보다 넓다. 스크롤 처음·중간·끝에서 가림 자리와 사진 속 버튼의 실제 클릭 효과가 함께 맞는다."""
+    sign = -1 if direction == "rtl" else 1
+    stops = [0, 300 * sign, 600 * sign]
+    site["/"] = f"<body dir={direction} style='width:1000px;height:900px'>" + "".join(
+        FIELD.format(x=s + 50, y=140, attrs="type=password value=pw") + MARK.format(x=s + 200, y=220) for s in stops)
+    async with wire() as w:
+        await w.open()
+        await w.page.evaluate("x => scrollTo(x, 100)", stops[at])
+        assert await w.page.evaluate("[scrollX, scrollY]") == [stops[at], 100]
+        _, png, meta = await w.shot()
+        assert (png.width, png.height) == (400, 300)
+        assert (meta["origin_x"], meta["origin_y"]) == (stops[at] + (600 if sign < 0 else 0), 100)
+        assert png.solid((50, 40, 130, 60), BLACK) and png.count(LIME) == 0
+        assert png.solid((200, 120, 220, 130), MAGENTA)
+        await _click(w, *png.center_of(MAGENTA))
+        assert await w.page.evaluate(PRESSED) == [i == at for i in range(3)]
+        assert await w.page.evaluate("[innerWidth, innerHeight, devicePixelRatio]") == [400, 300, 2]
+
+
+@requires_chromium
+@pytest.mark.parametrize("at", [0, 1, 2])
+@pytest.mark.parametrize("direction", ["ltr", "rtl"])
+async def test_wide_document_som_pixels_are_the_clicked_viewport(site, wire, direction, at):
+    sign = -1 if direction == "rtl" else 1
+    stops = [0, 900 * sign, 1800 * sign]
+    button = ("<button style='position:absolute;left:{x}px;top:220px;width:90px;height:60px;background:#f0f;border:0' "
+              "onclick='this.setAttribute(`aria-pressed`,`true`)'></button>")
+    site["/"] = f"<body dir={direction} style='width:3080px;height:900px'>" + "".join(
+        FIELD.format(x=s + 50, y=140, attrs="type=password value=pw") + button.format(x=s + 500) for s in stops)
+    async with wire(som_enabled=True) as w:
+        await w.open(view={"width": 1280, "height": 720})
+        await w.page.evaluate("x => scrollTo(x, 0)", stops[at])
+        env, png, _ = await w.shot(annotate_som=True)
+        assert png.count(LIME) == 0 and png.solid((90, 140, 130, 160), BLACK)
+        assert png.solid((535, 220, 590, 280), MAGENTA) and png.solid((500, 240, 590, 280), MAGENTA)
+        assert {500, 50} <= {t["bbox"]["x"] for t in env["data"]["som_tags"]}
+        await _click(w, 560, 260)
+        assert await w.page.evaluate(PRESSED) == [i == at for i in range(3)]
+
+
+@requires_chromium
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "isolated"])
+@pytest.mark.parametrize("scroll", [0, -300, -600])
+async def test_right_to_left_frame_capture_matches_click_and_bbox(site, wire, dpr2, host, scroll, monkeypatch):
+    if host == "isolated":
+        _isolate_sites(monkeypatch)
+        host = "localhost"
+    site["/in"] = FIELD.format(x=20, y=20, attrs="type=password value=pw") + MARK.format(x=150, y=60)
+    site["/"] = ("<body dir=rtl style='width:1000px;height:900px'>"
+                 f"<iframe id=f style='position:absolute;left:{scroll + 60}px;top:50px;width:250px;height:150px;border:5px solid' "
+                 f"src='http://{host}:{site['port']}/in'></iframe>")
+    async with wire(pre_approved_actions=("click:*",)) as w:
+        await w.open()
+        await w.page.evaluate("x => scrollTo(x, 0)", scroll)
+        inner = w.page.frames[1]
+        switched, _ = await w.call(tool_name(ActionType.SWITCH_FRAME), frame_selector="#f")
+        assert switched["success"], switched
+        env, png, _ = await w.shot()
+        box = env["data"]["frame_bbox"]
+        assert (box["x"], box["y"]) == (60, 50)
+        assert png.at(box["x"] + 2, box["y"] + 20) != (255, 255, 255)  # 테두리
+        assert png.solid((85, 75, 165, 95), BLACK) and png.count(LIME) == 0
+        await _click(w, *png.center_of(MAGENTA))
+        assert await inner.evaluate("window.hits") == [True]
+
+
+@requires_chromium
+@pytest.mark.parametrize("attrs", ["type=password value=pw", "aria-label='검색어'"])
+async def test_right_to_left_capture_on_a_double_density_window(site, wire, monkeypatch, attrs):
+    """창 자체가 배율 2(레티나)면 화면 그림이 두 배로 온다 — CSS 픽셀로 줄여 돌려준다."""
+    from playwright.async_api import BrowserType
+
+    real = BrowserType.launch
+
+    async def launch(self: Any, **kw: Any) -> Any:
+        return await real(self, **{**kw, "args": [*(kw.get("args") or []), "--force-device-scale-factor=2"]})
+
+    monkeypatch.setattr(BrowserType, "launch", launch)
+    site["/"] = ("<body dir=rtl style='width:1000px;height:900px'>" + FIELD.format(x=50, y=40, attrs=attrs)
+                 + MARK.format(x=200, y=120))
+    async with wire() as w:
+        await w.open()
+        _, png, _ = await w.shot()
+        assert (png.width, png.height) == (400, 300)
+        assert png.solid((51, 41, 129, 59), BLACK if "password" in attrs else LIME)
+        assert png.solid((201, 121, 219, 129), MAGENTA)
+        await _click(w, *png.center_of(MAGENTA))
+        assert await w.page.evaluate("window.hits") == [True]
+
+
+@requires_chromium
+@pytest.mark.parametrize("change", ["scroll", "resize", "surface"])
+async def test_region_change_during_capture_returns_no_image(site, wire, monkeypatch, change):
+    """민감 칸이 없어도, 찍은 영역이 지금 화면과 같다고 확인되지 않으면 이미지를 주지 않는다."""
+    site["/"] = f"<body dir={'rtl' if change == 'surface' else 'ltr'} style='width:1000px;height:900px'>가"
+    async with wire() as w:
+        await w.open()
+        if change == "surface":
+            async def odd(*_a: Any) -> bytes:
+                return png_bytes(400, 200)
+
+            monkeypatch.setattr(page_image, "_surface_png", odd)
+        else:
+            real = w.page.screenshot
+
+            async def shot(**kw: Any) -> bytes:
+                png = await real(**kw)
+                await (w.page.evaluate("scrollTo(0, 40)") if change == "scroll"
+                       else w.page.set_viewport_size({"width": 500, "height": 300}))
+                return png
+
+            monkeypatch.setattr(w.page, "screenshot", shot)
+        await w.refused()
+
+
+@requires_chromium
+@pytest.mark.parametrize("args", [{}, {"full_page": True}, {"annotate_som": True}])
+async def test_capture_does_not_touch_the_page_dom(site, wire, args):
+    site["/"] = ("<button>열기</button>" + FIELD.format(x=50, y=140, attrs="type=password value=pw")
+                 + "<script>new MutationObserver((m) => { window.seen = (window.seen || 0) + m.length; }).observe(document,"
+                   "{subtree: true, childList: true, attributes: true, characterData: true})</script>")
+    async with wire(som_enabled=True) as w:
+        await w.open(view={"width": 1280, "height": 720})
+        await w.page.evaluate("window.seen = 0")
+        await w.shot(**args)
+        await w.page.evaluate("new Promise(r => setTimeout(r, 50))")
+        assert await w.page.evaluate("window.seen") == 0
+        await w.page.evaluate("document.body.append('x')")  # 감시자가 살아 있다
+        assert await w.page.evaluate("new Promise(r => setTimeout(() => r(window.seen), 0))") == 1
+
+
 @requires_chromium
 async def test_split_code_boxes_and_typed_secret_are_black(site, wire, tmp_path):
     from security import SecretStore
@@ -501,7 +647,7 @@ async def test_full_page_is_shrunk_with_mask_and_scale(site, wire, monkeypatch):
         k = meta["scale"]
         assert 0.1 <= k < 1 and env["data"]["bytes"] <= 300_000
         assert (png.width, png.height) == (meta["image_width"], meta["image_height"])
-        assert abs(png.width - 400 * k) <= 1 and abs(png.height - 1000 * k) <= 1
+        assert abs(png.width - 400 * k) <= 0.51 and abs(png.height - 1000 * k) <= 0.51
         assert (meta["page_width"], meta["page_height"]) == (400, 1000)
         assert png.solid((40 * k, 800 * k, 120 * k, 820 * k), BLACK)
         assert not png.solid((40 * k, 700 * k, 120 * k, 720 * k), BLACK)
@@ -516,7 +662,27 @@ async def test_long_full_page_is_shrunk_to_side_limit(site, wire):
     async with wire() as w:
         await w.open()
         _, png, meta = await w.shot(full_page=True)
-        assert png.height == 8000 and meta["page_height"] == 9000 and meta["scale"] == pytest.approx(8 / 9, abs=0.002)
+        assert png.height == 8000 and meta["page_height"] == 9000 and meta["scale"] == pytest.approx(8 / 9, abs=1e-6)
+
+
+@requires_chromium
+@pytest.mark.parametrize("width,height", [(400, 15_000), (15_000, 400)])
+async def test_shrunk_meta_restores_both_axes(site, wire, width, height):
+    """_meta 만으로 이미지 끝과 끝쪽 표식의 문서 좌표를 되찾는다 — 축마다 이미지 1픽셀에 해당하는 거리 안."""
+    x, y = width - 90, height - 80
+    site["/"] = (f"<body style='width:{width}px;height:{height}px'>"
+                 f"<div style='position:absolute;left:{x}px;top:{y}px;width:60px;height:40px;background:#f0f'></div>")
+    async with wire() as w:
+        await w.open()
+        _, png, meta = await w.shot(full_page=True)
+        assert max(png.width, png.height) == 8000 and (meta["page_width"], meta["page_height"]) == (width, height)
+        step = 1 / meta["scale"]
+        assert abs(meta["image_width"] / meta["scale"] + meta["origin_x"] - width) <= step
+        assert abs(meta["image_height"] / meta["scale"] + meta["origin_y"] - height) <= step
+        hits = [(i, j) for j in range(png.height) for i in range(png.width) if png.at(i, j) == MAGENTA]
+        for axis, middle in ((0, x + 30), (1, y + 20)):
+            seen = [p[axis] for p in hits]
+            assert abs((min(seen) + max(seen) + 1) / 2 / meta["scale"] - middle) <= step
 
 
 @requires_chromium
@@ -588,6 +754,42 @@ async def test_som_image_block_replaces_base64(site, wire, dpr2):
         # 내부 결과(run 루프)는 그대로 image_b64 를 갖는다.
         inner = await w.backend._dispatcher.dispatch(ActionType.TAKE_SCREENSHOT, {"annotate_som": True})
         assert len(base64.b64decode(inner.data["image_b64"], validate=True)) == inner.data["bytes"]
+
+
+YELLOW = (255, 235, 59)
+
+
+@requires_chromium
+async def test_som_tags_do_not_change_the_page_layout(site, wire):
+    """`body:last-child` 는 html 끝에 무엇이 붙으면 풀린다 — 태그를 DOM 에 넣으면 칸이 옮겨 가 인증번호가 보인다."""
+    site["/"] = ("<style>body:last-child input{left:310px!important}</style><body><button>View</button>"
+                 + FIELD.format(x=30, y=110, attrs="autocomplete=one-time-code value=TEST"))
+    async with wire(som_enabled=True) as w:
+        await w.open(view={"width": 1280, "height": 720})
+        env, png, meta = await w.shot(annotate_som=True)
+        assert meta["masked_fields"] == 1 and png.count(LIME) == 0
+        assert png.solid((340, 110, 390, 130), BLACK) and png.solid((310, 128, 390, 130), BLACK)
+        assert png.solid((30, 110, 110, 130), (255, 255, 255))
+        assert sorted(t["bbox"]["x"] for t in env["data"]["som_tags"])[-1] == 310
+        # 가린 칸의 태그 자리에는 태그 색(노랑·검정과 그 사이)만 있다 — 칸의 초록이 비치지 않는다.
+        assert png.at(312, 112) == YELLOW
+        assert all(r * 235 // 255 - 3 <= g <= r * 235 // 255 + 3 and b <= 62
+                   for r, g, b in (png.at(x, y) for y in range(110, 130) for x in range(310, 390)))
+
+
+@requires_chromium
+@pytest.mark.parametrize("broken", ["mask", "after_tags"])
+async def test_som_checks_the_png_it_sends(site, wire, monkeypatch, broken):
+    """되읽기 확인은 태그까지 얹은, 실제로 보내는 PNG 를 본다."""
+    js = page_image._COMPOSE_JS
+    old, new = {"mask": ("g.fillRect(a, b, p - a, q - b);", ""),
+                "after_tags": ("drawTags(g, labels);  // 보낼 그림", "drawTags(g, labels); g.drawImage(src, 0, 0, w, h);")}[broken]
+    assert js.count(old) == 1
+    monkeypatch.setattr(page_image, "_COMPOSE_JS", js.replace(old, new))
+    site["/"] = FIELD.format(x=50, y=140, attrs="type=password value=pw")
+    async with wire(som_enabled=True) as w:
+        await w.open(view={"width": 1280, "height": 720})
+        await w.refused(annotate_som=True)
 
 
 @requires_chromium

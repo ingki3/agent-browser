@@ -3,8 +3,10 @@
 흐름: 민감 칸 판독 → 캡처 한 번(Playwright, `scale="css"`) → 민감 칸 재판독 → 가림·(전체 캡처만) 축소 → 되읽어 확인.
 
 * 좌표: 일반 캡처의 이미지 픽셀 = 최상위 뷰포트 CSS 픽셀 = `click(x, y)` 좌표. 전체 캡처는 문서 원점의 열람용.
+  Playwright 는 스크롤 값이 음수인 문서(오른쪽에서 왼쪽으로 쓰는 넓은 문서 등)에서 화면이 아닌 곳을 찍는다 — 그 자리가 실제
+  화면과 다르면 화면에 떠 있는 그림을 그대로 받는다(`_surface_png`). 앞뒤로 화면이 움직였으면 거부.
 * 가림: 비밀번호·인증번호 등 민감 칸(Enter 게이트와 같은 판정표)을 모든 프레임·open shadow 에서 찾아 **캡처된 픽셀 위에**
-  불투명하게 칠한다. 페이지 DOM 은 바꾸지 않는다(판독·합성은 격리 world).
+  불투명하게 칠한다. 페이지 DOM 은 바꾸지 않는다(판독·합성은 격리 world, SoM 태그도 픽셀 위에 그린다).
 * 못 찾거나(프레임 판독 실패) 자리를 확신할 수 없거나(캡처 앞뒤 자리가 다름, 원근 변형) 크기를 확인할 수 없으면
   `CaptureRefused` — 이미지를 주지 않는다. 다시 찍지 않는다.
 
@@ -182,6 +184,8 @@ class _Survey:
     scroll_y: float
     page_width: float
     page_height: float
+    #: Playwright 의 일반 캡처가 찍을 자리가 실제 화면과 같은가.
+    aligned: bool = True
     masks: List[Rect] = field(default_factory=list)
 
 
@@ -275,10 +279,12 @@ class _Surveyor:
         if data["zoom"] != 1:
             raise CaptureRefused("화면이 손가락 확대 상태라 좌표를 확신할 수 없습니다")
         # 문서 그림의 왼쪽 위에서 잰 화면 위치 — 오른쪽에서 왼쪽으로 쓰는 문서는 scrollX 가 0 이하라 그대로 쓰면 어긋난다(실측).
-        at = (await cdp.send("Page.getLayoutMetrics"))["cssLayoutViewport"]
+        metrics = await cdp.send("Page.getLayoutMetrics")
+        at, shot_at = metrics["cssLayoutViewport"], metrics["cssVisualViewport"]
         out = _Survey(
             loader=str((tree.get("frame") or {}).get("loaderId") or ""), width=data["w"], height=data["h"],
             scroll_x=float(at["pageX"]), scroll_y=float(at["pageY"]), page_width=data["dw"], page_height=data["dh"],
+            aligned=all(abs(float(at[k]) - float(shot_at[k])) < 0.01 for k in ("pageX", "pageY")),
         )
         area: Rect = (0.0, 0.0, out.width, out.height)
         if self.full_page:
@@ -389,20 +395,38 @@ class _Surveyor:
                 await self._collect(other[0], other[1], child, grand, lambda x, y: (x, y), above, seen, masks)
 
 
-# -- 가림·축소 (캡처된 픽셀 위에서, 격리 world) ----------------------------------------------------------
+# -- 가림·축소·태그 (캡처된 픽셀 위에서, 격리 world) -------------------------------------------------------
 
-#: this 없음. (b64, masks[[x0,y0,x1,y1] 이미지 픽셀], labels[{tag,x,y}], limit, side, minScale, shrink) → {b64, scale} | {why}
-_COMPOSE_JS = """async (b64, masks, labels, limit, side, minScale, shrink) => {
+#: SoM 태그를 그림 위에 불투명하게 그린다. 좌상단이 그림 밖이면 안으로 당긴다. 페이지 그림(src)에는 닿지 않는다.
+_TAGS_JS = """(g, labels) => {
+  g.font = "bold 12px monospace"; g.textBaseline = "middle";
+  for (const it of labels) {
+    const x = Math.max(0, Math.round(it.x)), y = Math.max(0, Math.round(it.y));
+    const tw = Math.ceil(g.measureText(it.tag).width) + 8;
+    g.fillStyle = "#000"; g.fillRect(x, y, tw, 18);
+    g.fillStyle = "#ffeb3b"; g.fillRect(x + 1, y + 1, tw - 2, 16);
+    g.fillStyle = "#000"; g.fillText(it.tag, x + 4, y + 9);
+  }
+}"""
+
+#: this 없음. (b64, 원래 크기 [w,h](CSS 픽셀), masks[[x0,y0,x1,y1] CSS 픽셀], labels[{tag,x,y}], limit, side, minScale, shrink)
+#: → {b64, scale, masked} | {why}. scale 은 반올림하지 않은 축소비(두 축 공통).
+_COMPOSE_JS = """async (b64, base, masks, labels, limit, side, minScale, shrink) => {
   const blobOf = (t) => new Blob([Uint8Array.from(atob(t), (c) => c.charCodeAt(0))], {type: "image/png"});
   const opts = {colorSpaceConversion: "none"};
+  const canvas = (w, h) => {
+    const c = new OffscreenCanvas(w, h);
+    return [c, c.getContext("2d", {willReadFrequently: true})];
+  };
   const src = await createImageBitmap(blobOf(b64), opts);
-  let scale = shrink ? Math.min(1, side / src.width, side / src.height) : 1;
-  const paint = (withLabels) => {
-    const w = Math.max(1, Math.round(src.width * scale)), h = Math.max(1, Math.round(src.height * scale));
-    const c = new OffscreenCanvas(w, h), g = c.getContext("2d", {willReadFrequently: true});
+  const [W, H] = base;
+  let scale = shrink ? Math.min(1, side / W, side / H) : 1;
+  const paint = () => {
+    const w = Math.max(1, Math.round(W * scale)), h = Math.max(1, Math.round(H * scale));
+    const [c, g] = canvas(w, h);
     g.imageSmoothingQuality = "high";
     g.drawImage(src, 0, 0, w, h);
-    const kx = w / src.width, ky = h / src.height, boxes = [];
+    const kx = w / W, ky = h / H, boxes = [];
     g.fillStyle = "#000";
     for (const [x0, y0, x1, y1] of masks) {
       const a = Math.max(0, Math.floor(x0 * kx)), b = Math.max(0, Math.floor(y0 * ky));
@@ -411,36 +435,28 @@ _COMPOSE_JS = """async (b64, masks, labels, limit, side, minScale, shrink) => {
       g.fillRect(a, b, p - a, q - b);
       boxes.push([a, b, p - a, q - b]);
     }
-    if (withLabels) for (const it of labels) {
-      const x = Math.max(0, it.x), y = Math.max(0, it.y);
-      if (!masks.some(([x0, y0, x1, y1]) => x < x1 && x + 30 > x0 && y < y1 && y + 18 > y0)) continue;
-      g.font = "bold 12px monospace";
-      const tw = Math.ceil(g.measureText(it.tag).width) + 8;
-      g.fillStyle = "#000"; g.fillRect(x, y, tw, 18);
-      g.fillStyle = "#ffeb3b"; g.fillRect(x + 1, y + 1, tw - 2, 16);
-      g.fillStyle = "#000"; g.textBaseline = "middle"; g.fillText(it.tag, x + 4, y + 9);
-    }
+    drawTags(g, labels);  // 보낼 그림
     return [c, boxes];
   };
   for (let i = 0; i < 8; i++) {
     if (scale < minScale) return {why: "size"};
-    const [c, boxes] = paint(false);
-    let blob = await c.convertToBlob({type: "image/png"});
+    const [c, boxes] = paint();
+    const blob = await c.convertToBlob({type: "image/png"});
     if (blob.size > limit) {
       if (!shrink) return {why: "size"};
       scale *= Math.min(0.9, Math.sqrt(limit / blob.size) * 0.95);
       continue;
     }
-    if (boxes.length) {  // 되읽어 확인: 내보낼 PNG 를 실제로 복호화해 가린 자리가 모두 불투명한 검정인가
+    if (boxes.length) {  // 되읽어 확인: 보낼 PNG 를 실제로 복호화해 가린 자리에 검정과 태그만 있는가(페이지 그림을 모르는 판과 비교)
       const back = await createImageBitmap(blob, opts);
-      const t = new OffscreenCanvas(back.width, back.height), g = t.getContext("2d", {willReadFrequently: true});
+      const [, g] = canvas(back.width, back.height), [, r] = canvas(back.width, back.height);
       g.drawImage(back, 0, 0);
-      for (const [x, y, w, h] of boxes) {
-        const d = new Uint32Array(g.getImageData(x, y, w, h).data.buffer);
-        if (d.some((v) => v !== 0xff000000)) return {why: "mask"};
+      r.fillStyle = "#000"; r.fillRect(0, 0, back.width, back.height);
+      drawTags(r, labels);
+      for (const box of boxes) {
+        const d = new Uint32Array(g.getImageData(...box).data.buffer), want = new Uint32Array(r.getImageData(...box).data.buffer);
+        if (d.some((v, i) => v !== want[i])) return {why: "mask"};
       }
-      if (labels.length) blob = await paint(true)[0].convertToBlob({type: "image/png"});
-      if (blob.size > limit) return {why: "size"};
     }
     const url = await new Promise((ok, no) => {
       const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = no; r.readAsDataURL(blob);
@@ -455,15 +471,23 @@ def _too_big() -> CaptureRefused:
     return CaptureRefused(f"PNG 가 상한({MAX_PNG_BYTES // (1024 * 1024)}MiB)을 넘습니다")
 
 
-async def _compose(dispatcher: Any, page: Any, png: bytes, masks: List[Rect], labels: Sequence[Dict[str, Any]],
-                   shrink: bool) -> Tuple[bytes, float]:
+async def _surface_png(dispatcher: Any, page: Any) -> bytes:
+    """지금 화면에 떠 있는 그림 그대로(자리 계산 없음 — 정의상 클릭이 닿는 화면). 창 배율만큼 클 수 있다.
+
+    clip 을 주면 안 된다 — 이 세션은 Playwright 의 배율 흉내를 몰라 페이지의 devicePixelRatio 를 바꿔 놓는다(실측)."""
     cdp = await dispatcher._gate_cdp_for(page)
-    args = [base64.b64encode(png).decode("ascii"), [list(m) for m in masks], list(labels), MAX_PNG_BYTES,
+    return base64.b64decode((await cdp.send("Page.captureScreenshot"))["data"])  # 기본 형식이 PNG
+
+
+async def _compose(dispatcher: Any, page: Any, png: bytes, size: Tuple[int, int], masks: List[Rect],
+                   labels: Sequence[Dict[str, Any]], shrink: bool) -> Tuple[bytes, float]:
+    cdp = await dispatcher._gate_cdp_for(page)
+    args = [base64.b64encode(png).decode("ascii"), list(size), [list(m) for m in masks], list(labels), MAX_PNG_BYTES,
             MAX_FULL_SIDE_PX, MIN_SCALE, shrink]
 
     async def run(context_id: int) -> Any:
         return await cdp.send("Runtime.evaluate", {
-            "expression": f"({_COMPOSE_JS})(...{json.dumps(args)})", "contextId": context_id,
+            "expression": f"{{ const drawTags = {_TAGS_JS}; ({_COMPOSE_JS})(...{json.dumps(args)}) }}", "contextId": context_id,
             "awaitPromise": True, "returnByValue": True})
 
     res = await dispatcher._in_gate_world(cdp, "", run)
@@ -491,9 +515,16 @@ def _settled_masks(before: _Survey, after: _Survey) -> List[Rect]:
             for m, n in zip(before.masks, after.masks)]
 
 
+def _same_view(before: _Survey, after: _Survey) -> bool:
+    """캡처 앞뒤의 화면이 같은 자리·같은 크기인가 — 아니면 이미지 픽셀이 지금 클릭이 누르는 곳이 아니다."""
+    return before.aligned == after.aligned and all(abs(a - b) <= 0.5 for a, b in (
+        (before.scroll_x, after.scroll_x), (before.scroll_y, after.scroll_y),
+        (before.width, after.width), (before.height, after.height)))
+
+
 async def capture_page(dispatcher: Any, page: Any, shoot: Callable[[], Awaitable[bytes]], *, full_page: bool = False,
                        labels: Sequence[Dict[str, Any]] = ()) -> PageImage:
-    """shoot() 이 찍은 한 장을 가리고(필요하면 줄여) 돌려준다. 확신할 수 없으면 CaptureRefused."""
+    """shoot() 이 찍은 한 장을 가리고(필요하면 줄이고 SoM 태그 labels 를 얹어) 돌려준다. 확신할 수 없으면 CaptureRefused."""
     surveyor = _Surveyor(dispatcher, page, full_page)
 
     async def step(work: Awaitable[Any]) -> Any:
@@ -514,14 +545,26 @@ async def capture_page(dispatcher: Any, page: Any, shoot: Callable[[], Awaitable
         raise CaptureRefused("한 변이 너무 길어 온전히 찍을 수 없습니다 — 스크롤하며 화면 단위로 찍으세요")
 
     await step(surveyor.settle())
-    raw = await shoot()
-    width, height = png_size(raw)
+    resize = False
+    if full_page or before.aligned:
+        raw = await shoot()
+        width, height = png_size(raw)
+    else:
+        raw = await step(_surface_png(dispatcher, page))
+        got = png_size(raw)
+        ratio = got[0] / want_w  # 창 배율(레티나 창이면 2)
+        if ratio < 0.99 or abs(got[1] - want_h * ratio) > ratio:
+            raise CaptureRefused("이미지 크기가 화면 크기와 달라 좌표를 확신할 수 없습니다")
+        width, height = round(want_w), round(want_h)
+        resize = got != (width, height)
     if width * height > MAX_AREA_PX * 1.01:
         raise CaptureRefused("캡처하는 동안 페이지가 상한보다 커졌습니다")
     if not full_page and (abs(width - want_w) > 1 or abs(height - want_h) > 1):
         raise CaptureRefused("이미지 크기가 화면 크기와 달라 좌표를 확신할 수 없습니다")
     after: _Survey = await step(surveyor.survey())
     masks = _settled_masks(before, after)
+    if not full_page and not _same_view(before, after):
+        raise CaptureRefused("캡처하는 동안 화면이 스크롤되거나 크기가 바뀌어 좌표를 확신할 수 없습니다")
     if full_page and masks:
         if (before.scroll_x, before.scroll_y) != (after.scroll_x, after.scroll_y) \
                 or abs(width - want_w) > 1 or abs(height - want_h) > 1:
@@ -530,15 +573,15 @@ async def capture_page(dispatcher: Any, page: Any, shoot: Callable[[], Awaitable
                  for m in masks]
 
     png, scale = raw, 1.0
-    if masks or (full_page and (len(raw) > MAX_PNG_BYTES or max(width, height) > MAX_FULL_SIDE_PX)):
-        png, scale = await step(_compose(dispatcher, page, raw, masks, labels, full_page))
+    if masks or labels or resize or (full_page and (len(raw) > MAX_PNG_BYTES or max(width, height) > MAX_FULL_SIDE_PX)):
+        png, scale = await step(_compose(dispatcher, page, raw, (width, height), masks, labels, full_page))
     if len(png) > MAX_PNG_BYTES:
         raise _too_big()
     out_w, out_h = png_size(png)
     if abs(out_w - width * scale) > 1 or abs(out_h - height * scale) > 1:
         raise CaptureRefused("이미지 크기를 확인하지 못했습니다")
     return PageImage(
-        png=png, width=out_w, height=out_h, full_page=full_page, masked=len(masks), scale=round(out_w / width, 6),
+        png=png, width=out_w, height=out_h, full_page=full_page, masked=len(masks), scale=round(scale, 6),
         page_width=round(after.page_width), page_height=round(after.page_height),
         scroll_x=round(after.scroll_x), scroll_y=round(after.scroll_y),
         viewport_width=round(after.width), viewport_height=round(after.height),

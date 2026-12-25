@@ -8240,8 +8240,10 @@ class ActionDispatcher:
         full_page = bool(params.get("full_page", False))
         try:
             # WS-109: CSS 픽셀 크기 — 일반 캡처의 이미지 픽셀이 곧 click(x, y) 좌표다. 민감 칸은 이 한 장 위에서 가린다.
+            # caret="initial": 기본값은 입력칸마다 style 을 고쳐 페이지 DOM 을 바꾼다.
             shot = await capture_page(
-                self, shot_page, lambda: shot_page.screenshot(full_page=full_page, scale="css"), full_page=full_page)
+                self, shot_page, lambda: shot_page.screenshot(full_page=full_page, scale="css", caret="initial"),
+                full_page=full_page)
             if self.ctx.root_page is not None:
                 extra["captured"] = "root_page"
                 extra["frame_url"] = page.url
@@ -8772,17 +8774,15 @@ class ActionDispatcher:
         import base64
 
         from contracts import thresholds
-        from actions.page_image import CaptureRefused, capture_page, drop_image, offer_image
-        from vision import collect_candidates, render_som
-        from vision.overlay import ensure_viewport
+        from actions.page_image import CaptureRefused, drop_image, offer_image
+        from vision import collect_candidates
+        from vision.overlay import capture_som, ensure_viewport
 
         drop_image()
         try:
             await ensure_viewport(self.ctx.page)  # 후보 좌표·가림 자리·이미지가 같은 화면 크기를 보게 먼저 맞춘다
             candidates = await collect_candidates(self.ctx.page)
-            shot = await capture_page(
-                self, self.ctx.page, lambda: render_som(self.ctx.page, candidates),
-                labels=[{"tag": c.tag, "x": c.bbox.x, "y": c.bbox.y} for c in candidates])
+            shot = await capture_som(self, self.ctx.page, candidates)
             png = shot.png
         except CaptureRefused as exc:
             return self._capture_refused(action, exc)
