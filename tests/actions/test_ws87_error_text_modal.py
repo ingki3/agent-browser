@@ -194,6 +194,7 @@ async def test_navigate_failure_first_line_and_classification_unchanged(which, m
 _RAW_ALLOWED = {
     "_send_element_event",      # _ProtectedSaveRefused: 자체 예외(고정 문구)
     "_elementless_press_key",   # 에이전트 입력 되돌림(가림+자름)
+    "_capture_refused",         # page_image.CaptureRefused: 자체 예외(고정 문구·숫자·예외 종류 이름, WS-109)
     "_handle_for_selector",     # selector 해석: 에이전트 입력(NB3, 무인 모드에선 HITL 이 먼저 막음)
 }
 
