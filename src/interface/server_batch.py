@@ -2,7 +2,8 @@
 
 에이전트가 여러 단계를 한 번의 호출로 넘기면 차례로 실행한다. 원칙:
 
-* 단계마다 **단건 호출과 같은 관문**(`call_tool` — 조작권·manual-sites·HITL·승인·egress·robots·challenge·IPI 신호).
+* 단계마다 **단건 호출과 같은 관문**(`call_tool` — 조작권·manual-sites·HITL·승인·egress·challenge·IPI 신호).
+  robots.txt 신호는 멈춤 조건이 아니다(WS-108) — 단건처럼 최종 관찰의 `data.robots` 로 싣고 계속한다.
   임의 JS 실행 없음, 판단은 에이전트. 묶음 전체가 이 작업 공간의 직렬화 구간(`_dispatch_serial`) 안 + 자가 치유 끔.
 * 대상은 `target:{role, name, group?}` 로만 지정한다(element_id·selector·좌표·epoch 금지). 단계마다 현재 화면을 전체 후보
   (자르기 전)로 다시 관찰해 role + 이름(NFKC·공백 정규화 정확 일치)으로 정확히 1개일 때만, 그 관찰의 핸들(v1.16.0 핀 포함 —
@@ -49,7 +50,7 @@ FORBIDDEN_ARG_KEYS = frozenset({"element_id", "target_element_id", "selector", "
 #: 응답 관찰 인자(observe_page 계약 키만 — tab_id 등 다른 키 거부).
 OBSERVE_KEYS = frozenset({"prune_top_n", "force_full_tree"})
 
-REASONS = ("action_failed", "approval_required", "manual_site", "human_control", "handoff", "challenge", "robots",
+REASONS = ("action_failed", "approval_required", "manual_site", "human_control", "handoff", "challenge",
            "egress", "injection_suspected", "dialog", "navigated", "new_tab", "target_not_found", "target_ambiguous",
            "target_unverifiable", "target_new", "group_mismatch", "focus_failed", "time_limit")
 
@@ -61,7 +62,6 @@ DETAILS = {
     "human_control": "사람이 조작권을 가짐",
     "handoff": "사람 인계 안내가 붙음",
     "challenge": "캡차/차단 화면",
-    "robots": "robots.txt 금지 신호",
     "egress": "외부 요청 차단(egress)",
     "injection_suspected": "페이지 글자에 지시처럼 보이는 문구(IPI 신호)",
     "dialog": "다이얼로그가 뜸(묶음 중)",
@@ -574,7 +574,8 @@ class BatchMixin:
     async def _batch_view(self, watch: _Watch, after_step: bool = False) -> Dict[str, Any]:
         """해석 관찰: 일반 observe_page 경로(같은 신호)로 전체 후보를 관찰하고, 자르기 전 요소 목록을 받는다.
 
-        신호(injection_suspected·robots·challenge·handoff·dialogs)가 붙었으면 멈춘다. 반환: {epoch, elements}.
+        신호(injection_suspected·challenge·handoff·dialogs)가 붙었으면 멈춘다(robots 는 안내일 뿐 — WS-108).
+        반환: {epoch, elements}.
         """
         late = getattr(self._dispatcher, "late_dialogs", None)
         if after_step and callable(late) and late():
@@ -723,9 +724,6 @@ class BatchMixin:
             return "challenge", None
         if data.get("handoff") is not None:
             return "handoff", None
-        robots = data.get("robots")
-        if isinstance(robots, dict) and (robots.get("disallowed") or robots.get("ai_agents_disallowed")):
-            return "robots", None
         if data.get("egress"):
             return "egress", None
         if data.get("injection_suspected") is not None:
