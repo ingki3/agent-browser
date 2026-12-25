@@ -8234,8 +8234,14 @@ class ActionDispatcher:
         # 프레임 안이면 최상위 페이지를 찍고 프레임 영역을 data 로 알린다.
         shot_page = self._top_page()
         extra: Dict[str, Any] = {}
+        from actions.page_image import CaptureRefused, capture_page, drop_image, offer_image
+
+        drop_image()
+        full_page = bool(params.get("full_page", False))
         try:
-            shot = await shot_page.screenshot(full_page=params.get("full_page", False))
+            # WS-109: CSS 픽셀 크기 — 일반 캡처의 이미지 픽셀이 곧 click(x, y) 좌표다. 민감 칸은 이 한 장 위에서 가린다.
+            shot = await capture_page(
+                self, shot_page, lambda: shot_page.screenshot(full_page=full_page, scale="css"), full_page=full_page)
             if self.ctx.root_page is not None:
                 extra["captured"] = "root_page"
                 extra["frame_url"] = page.url
@@ -8244,6 +8250,8 @@ class ActionDispatcher:
                 except Exception:  # noqa: BLE001
                     box = None
                 extra["frame_bbox"] = box
+        except CaptureRefused as exc:
+            return self._capture_refused(action, exc)
         except Exception as exc:  # noqa: BLE001
             return self._result(
                 success=False,
@@ -8252,9 +8260,17 @@ class ActionDispatcher:
                 error_code=ErrorCode.SCREENSHOT_FAILED,
                 error_message=f"스크린샷 실패: {type(exc).__name__}",
             )
+        offer_image(shot)
         return self._result(
             success=True, action=action, retry_safe=True,
-            data={"bytes": len(shot), **extra},
+            data={"bytes": len(shot.png), **extra},
+        )
+
+    def _capture_refused(self, action: ActionType, exc: Exception) -> ActionResult:
+        """WS-109: 가림·좌표·크기를 확신할 수 없어 이미지를 주지 않는다(고정 문구 — 페이지 글자 없음)."""
+        return self._result(
+            success=False, action=action, retry_safe=True, error_code=ErrorCode.SCREENSHOT_FAILED,
+            error_message=f"스크린샷 이미지를 돌려주지 않았습니다: {exc}.",
         )
 
     async def _click_coordinates(
@@ -8756,11 +8772,20 @@ class ActionDispatcher:
         import base64
 
         from contracts import thresholds
+        from actions.page_image import CaptureRefused, capture_page, drop_image, offer_image
         from vision import collect_candidates, render_som
+        from vision.overlay import ensure_viewport
 
+        drop_image()
         try:
+            await ensure_viewport(self.ctx.page)  # 후보 좌표·가림 자리·이미지가 같은 화면 크기를 보게 먼저 맞춘다
             candidates = await collect_candidates(self.ctx.page)
-            png = await render_som(self.ctx.page, candidates)
+            shot = await capture_page(
+                self, self.ctx.page, lambda: render_som(self.ctx.page, candidates),
+                labels=[{"tag": c.tag, "x": c.bbox.x, "y": c.bbox.y} for c in candidates])
+            png = shot.png
+        except CaptureRefused as exc:
+            return self._capture_refused(action, exc)
         except Exception as exc:  # noqa: BLE001
             return self._result(
                 success=False,
@@ -8770,6 +8795,7 @@ class ActionDispatcher:
                 error_message=f"SoM 캡처 실패: {type(exc).__name__}",  # WS-87(B3): 첫 줄도 페이지가 던진 문구 — 스크린샷과 같게
             )
 
+        offer_image(shot)
         return self._result(
             success=True,
             action=action,

@@ -61,7 +61,7 @@ _REMOVE_SCRIPT = """
 """ % {"attr": SOM_ATTR}
 
 
-async def _ensure_viewport(page: Any) -> None:
+async def ensure_viewport(page: Any) -> None:
     target = {
         "width": thresholds.VIEWPORT_WIDTH,
         "height": thresholds.VIEWPORT_HEIGHT,
@@ -76,7 +76,7 @@ async def render_som(page: Any, candidates: Sequence[SomCandidate]) -> bytes:
     후보가 비어 있으면 라벨 없는 일반 스크린샷을 반환한다 — 순수 Canvas
     페이지에서 좌표 모드로 넘어갈 때 VLM에 보낼 원본이 필요하다.
     """
-    await _ensure_viewport(page)
+    await ensure_viewport(page)
 
     items = [
         {"tag": c.tag, "x": c.bbox.x, "y": c.bbox.y}
@@ -88,7 +88,8 @@ async def render_som(page: Any, candidates: Sequence[SomCandidate]) -> bytes:
             await page.evaluate(_INJECT_SCRIPT, items)
             injected = True
         # full_page=False — 뷰포트 크기가 곧 토큰 산정 기준이다.
-        return await page.screenshot(type="png", full_page=False)
+        # scale="css" — 배율 2 화면에서도 이미지 픽셀 = 뷰포트 좌표(WS-109).
+        return await page.screenshot(type="png", full_page=False, scale="css")
     finally:
         if injected:
             try:

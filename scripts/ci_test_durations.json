@@ -86,6 +86,7 @@
  "tests/interface/test_serve_signals.py": 35.9,
  "tests/interface/test_session_cli.py": 2.8,
  "tests/interface/test_ws108_robots_batch.py": 26.0,
+ "tests/interface/test_ws109_screenshot_image.py": 46.0,
  "tests/interface/test_ws29_handoff_hub.py": 0.9,
  "tests/interface/test_ws29_mcp_handoff.py": 7.8,
  "tests/interface/test_ws29_r1.py": 8.7,
