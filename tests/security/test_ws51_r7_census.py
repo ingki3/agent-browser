@@ -89,8 +89,6 @@ TABLES = {
     ("security/robots_signal.py", "_USER_REQUEST_NOTES"): (FREE, "WS-54 data.robots.user_request 고정 문장"
                                                                  "(키는 scope 어휘)"),
     ("vision/grounder.py", "GROUND_REASONING"): (NOT_OUT, "VLM 요청 설정"),
-    ("vision/overlay.py", "_INJECT_SCRIPT"): (NOT_OUT, "페이지 주입 JS 의 % 치환"),
-    ("vision/overlay.py", "_REMOVE_SCRIPT"): (NOT_OUT, "페이지 주입 JS 의 % 치환"),
 }
 
 #: 키 → (분류, 근거). (키, 파일) 은 같은 키의 파일별 예외.

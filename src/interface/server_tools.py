@@ -282,6 +282,9 @@ class ToolsMixin:
             else:
                 result = await self._call_tool(name, arguments, capture)
             if capture and capture["gen"] != self._pixel_gen:
+                from actions.page_image import drop_image
+
+                drop_image()  # WS-109: 확인 코드가 찍혔을 수 있는 캡처 — 이미지도 버린다
                 return self._pixels_refused(ActionType.TAKE_SCREENSHOT)
             action = action_from_tool(name)
             # WS-61 R4: 조작권·HITL·검증 거부 같은 조기 반환을 포함한 모든 결과 경로에서 pending 초기화·소비.
