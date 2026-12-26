@@ -76,9 +76,9 @@ class ToolsMixin:
     async def _server_tool_payload(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         """call_server_tool 본문(가리기 전 원문 응답)."""
         args = dict(arguments or {})
-        if self.vision_locate and name == self.FIND_TOOL:
-            return await self._find_tool(args)  # WS-109: 켜졌을 때만 — 꺼져 있으면 모르는 도구
         if name not in SERVER_TOOLS:
+            if name == self.FIND_TOOL and self.vision_locate:
+                return await self._find_tool(args)  # WS-109: 켜졌을 때만 — 꺼져 있으면 모르는 도구
             return {"success": False, "error_code": ErrorCode.FEATURE_NOT_IMPLEMENTED.value,
                     "error_message": f"알 수 없는 툴: {name}"}
         extra = undeclared_keys(name, args)

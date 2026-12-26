@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import importlib
 import json
 import re
 from contextlib import asynccontextmanager
@@ -550,6 +551,27 @@ async def test_server_state_blocks_before_sending(find, change, why):
         finally:
             w.backend.hub.login = None
         assert w.model.bytes_in == 0
+
+
+def test_reasons_are_fixed_vocabulary_and_never_masked():
+    """등록된 비밀이 사유 낱말과 같아도 응답의 사유는 그대로다(가림이 제어 값을 깨지 않는다)."""
+    from interface.server_find import REFUSALS
+    public_url = importlib.import_module("security.public_url")  # 패키지가 같은 이름의 함수를 재수출한다
+    answers = {locate.parse_point(t, 10, 8).why for t in ('{"x":null,"y":null}', "", '{"x":10,"y":0}')}
+    assert set(public_url._FIND_REASONS) == set(REFUSALS) | answers | {"model_error", "timeout", "point_locked"}
+    assert len(set(public_url._FIND_REASONS)) == len(public_url._FIND_REASONS)
+    for why in public_url._FIND_REASONS:
+        assert public_url.control_value("reason", why)
+
+
+@requires_chromium
+async def test_expired_secret_request_does_not_block_forever(find):
+    async with find() as w:
+        await w.open()
+        _secret(w.backend)
+        assert _reason(await _find(w)) == "human_control"
+        assert w.backend.hub.cancel_request()
+        assert (await _found(w))["confirmed"]
 
 
 ADD = "(() => { const i = document.createElement('input'); i.type = 'password'; document.body.append(i); %s })()"

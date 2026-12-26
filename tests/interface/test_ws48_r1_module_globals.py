@@ -79,6 +79,8 @@ PRESERVED = (
     "_ACTION_BOUNDARY_KEYS", "_ECHO_KEY", "_ECHO_MAX", "declared_args", "undeclared_args_message", "undeclared_keys",
     # WS-94 extract_all 열린 레이어 우선 잘림 안내
     "_TRUNC_HINT_EXTRACT_LAYER",
+    # WS-109 화면 찾기(선택 도구 사양·조회 함수)
+    "FIND_SPEC", "FIND_TOOL", "server_tool_spec",
 )
 
 

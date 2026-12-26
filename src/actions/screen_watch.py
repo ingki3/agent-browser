@@ -184,7 +184,7 @@ class PageReading:
     """한 번의 판독. why 가 비어 있지 않으면 확신할 수 없다."""
 
     why: str = ""
-    sensitive: bool = False
+    protected: bool = False
     secret: bool = False
     #: 최상위와 보이는 자식 프레임 각각의 (차단·캡차 확인 식의 값, 최상위인가).
     probes: List[Tuple[Any, bool]] = field(default_factory=list)
@@ -304,7 +304,7 @@ class ScreenWatch:
             if got["why"]:
                 out.why = "unreadable" if got["why"] == "size" else "page_changed"
                 continue
-            out.sensitive = out.sensitive or any(blocks_sending(e) for e in got["fields"])
+            out.protected = out.protected or any(blocks_sending(e) for e in got["fields"])
             fresh.append(got["text"])
             if index == 0 or (got["w"] > 0 and got["h"] > 0):
                 out.probes.append((got["probe"], index == 0))

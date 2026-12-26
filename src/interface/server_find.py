@@ -237,7 +237,8 @@ class FindMixin:
         from interface.handoff import HOLDER_AGENT
 
         hub = self.hub
-        if hub.holder != HOLDER_AGENT or hub.secret_wanted or hub.login is not None or not self._gate.is_set():
+        if (hub.holder != HOLDER_AGENT or (hub.requested and hub.secret_wanted) or hub.login is not None
+                or not self._gate.is_set()):
             return "human_control"
         if self._pixels_blocked() or (run is not None and run["gen"] != self._pixel_gen):
             return "approval_code"
@@ -252,7 +253,7 @@ class FindMixin:
 
         page = run["page"]
         # 민감 신호를 먼저 본다 — 페이지가 함께 바뀌었어도 사유가 분명하게.
-        if reading.sensitive:
+        if reading.protected:
             raise SendRefused("sensitive_field")
         if reading.secret:
             raise SendRefused("secret_on_screen")
