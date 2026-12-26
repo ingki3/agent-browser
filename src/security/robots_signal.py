@@ -53,7 +53,10 @@ ROBOTS_INSTRUCTIONS = (
     "아닙니다(기존 목록에는 사용자 요청 봇도 포함) — disallowed·user_fetch_agents_allowed·content_signal 을 참고하세요. "
     "data.robots.user_request 가 있으면 따르세요: 사용자가 직접 준 주소·콕 집은 한 페이지 읽기는 named_ai 금지여도 "
     "진행하고 robots 신호를 한 줄로 알리되, 같은 사이트 여러 페이지 수집·반복 크롤은 하지 마세요. "
-    "all_bots(`User-agent: *` 금지)는 사용자 확인 뒤에만 진행하세요."
+    "all_bots·all_bots_and_named_ai도 이 신호만으로 묶음을 멈추지 않습니다. "
+    "실제 차단·캡차·승인 등 다른 중단 사유가 우선합니다. "
+    "사용자가 요청한 범위에서 진행하고 결과에 note를 한 줄로 알리세요. "
+    "모든 금지 범위에서 수집·반복 크롤은 하지 마세요."
 )
 RobotsScope = Literal["all_bots", "named_ai", "all_bots_and_named_ai", "none"]
 _SCOPE_NOTES = {
@@ -62,16 +65,18 @@ _SCOPE_NOTES = {
     "all_bots_and_named_ai": "이 경로는 robots.txt 가 모든 봇에 대해 금지하고, AI 봇 일부도 이름으로 따로 금지합니다.",
 }
 #: WS-54: data.robots.user_request 고정 문장 — 금지 신호(scope != none)가 있을 때만 싣는다(허용·none·미확인은 생략).
-#: 키는 scope 어휘. named_ai 만 '사용자가 직접 요청한 한 페이지 읽기는 진행', `*` 금지는 사용자 확인 뒤.
+#: 키는 scope 어휘. named_ai 는 '직접 요청한 한 페이지 읽기는 진행', `*` 금지는 요청 범위에서 진행 + note 알림(WS-108).
 _USER_REQUEST_NOTES = {
     "named_ai": "사용자가 이 주소를 직접 주거나 이 페이지를 콕 집어 요청한 한 페이지 읽기는 사람이 브라우저로 여는 것과 "
                 "같은 성격이라 진행해도 됩니다 — 결과에 robots 신호(note)를 한 줄로 알리세요. "
                 "같은 사이트의 여러 페이지를 스스로 돌며 모으는 수집·반복 크롤은 하지 마세요.",
-    "all_bots": "이 경로는 robots.txt 가 `User-agent: *` 로 모든 봇을 막았습니다 — 사용자가 이 주소를 직접 줬더라도 "
-                "robots 신호(note)를 알리고 사용자 확인을 받기 전에는 진행하지 마세요. "
+    "all_bots": "robots.txt의 `User-agent: *` 금지는 사이트가 자동 접근을 원하지 않는다는 뜻입니다. "
+                "이 신호만으로 접속 차단 여부를 알 수는 없습니다. "
+                "다른 중단 사유가 없으면 사용자 요청 범위에서 진행하고 결과에 note를 그대로 한 줄로 알리세요. "
                 "같은 사이트의 여러 페이지를 스스로 돌며 모으는 수집·반복 크롤은 하지 마세요.",
-    "all_bots_and_named_ai": "이 경로는 robots.txt 가 `User-agent: *` 로 모든 봇을 막았습니다 — 사용자가 이 주소를 직접 "
-                             "줬더라도 robots 신호(note)를 알리고 사용자 확인을 받기 전에는 진행하지 마세요. "
+    "all_bots_and_named_ai": "robots.txt의 `User-agent: *` 금지는 사이트가 자동 접근을 원하지 않는다는 뜻입니다. "
+                             "이 신호만으로 접속 차단 여부를 알 수는 없습니다. "
+                             "다른 중단 사유가 없으면 사용자 요청 범위에서 진행하고 결과에 note를 그대로 한 줄로 알리세요. "
                              "같은 사이트의 여러 페이지를 스스로 돌며 모으는 수집·반복 크롤은 하지 마세요.",
 }
 _UNRESERVED = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")

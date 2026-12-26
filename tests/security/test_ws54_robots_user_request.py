@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import pytest
 
-from security.robots_signal import ROBOTS_INSTRUCTIONS, RobotsRules
+from security.robots_signal import _USER_REQUEST_NOTES, ROBOTS_INSTRUCTIONS, RobotsRules
 
 NAMED_AI = ("사용자가 이 주소를 직접 주거나 이 페이지를 콕 집어 요청한 한 페이지 읽기는 사람이 브라우저로 여는 것과 "
             "같은 성격이라 진행해도 됩니다 — 결과에 robots 신호(note)를 한 줄로 알리세요. "
             "같은 사이트의 여러 페이지를 스스로 돌며 모으는 수집·반복 크롤은 하지 마세요.")
-ALL_BOTS = ("이 경로는 robots.txt 가 `User-agent: *` 로 모든 봇을 막았습니다 — 사용자가 이 주소를 직접 줬더라도 "
-            "robots 신호(note)를 알리고 사용자 확인을 받기 전에는 진행하지 마세요. "
+ALL_BOTS = ("robots.txt의 `User-agent: *` 금지는 사이트가 자동 접근을 원하지 않는다는 뜻입니다. "
+            "이 신호만으로 접속 차단 여부를 알 수는 없습니다. "
+            "다른 중단 사유가 없으면 사용자 요청 범위에서 진행하고 결과에 note를 그대로 한 줄로 알리세요. "
             "같은 사이트의 여러 페이지를 스스로 돌며 모으는 수집·반복 크롤은 하지 마세요.")
 
 URL = "http://local/robots.txt"
@@ -48,10 +49,17 @@ def test_user_request_field_table(body, path, scope, expected):
 
 
 def test_scope_branches_differ_in_meaning():
-    assert "진행해도 됩니다" in NAMED_AI and "사용자 확인" not in NAMED_AI
-    assert "User-agent: *" in ALL_BOTS and "사용자 확인" in ALL_BOTS and "진행해도 됩니다" not in ALL_BOTS
-    for text in (NAMED_AI, ALL_BOTS):
+    # WS-108: 시험 상수가 아니라 실제 문구를 본다. `*` 금지도 확인 의무가 아니라 '요청 범위에서 진행 + note 알림'.
+    notes = _USER_REQUEST_NOTES
+    assert set(notes) == {"named_ai", "all_bots", "all_bots_and_named_ai"}
+    assert "진행해도 됩니다" in notes["named_ai"] and "한 페이지 읽기" in notes["named_ai"]
+    for scope in ("all_bots", "all_bots_and_named_ai"):
+        assert "User-agent: *" in notes[scope] and "진행해도 됩니다" not in notes[scope]
+        assert "다른 중단 사유가 없으면 사용자 요청 범위에서 진행" in notes[scope]
+        assert "접속 차단 여부를 알 수는 없습니다" in notes[scope]
+    for text in notes.values():
         assert "수집·반복 크롤은 하지 마세요" in text
+        assert "사용자 확인" not in text and "진행하지 마세요" not in text
 
 
 def test_instructions_describe_user_request_without_contradiction():
@@ -64,5 +72,9 @@ def test_instructions_describe_user_request_without_contradiction():
     assert "data.robots.user_request" in text
     assert "한 페이지 읽기" in text and "named_ai" in text
     assert "수집·반복 크롤" in text
-    assert "all_bots" in text and "사용자 확인" in text
+    # WS-108: 두 전체 금지 scope 도 묶음을 멈추지 않고, 실제 차단·승인이 우선이며, 확인 의무 문장은 없다.
+    assert "all_bots·all_bots_and_named_ai도 이 신호만으로 묶음을 멈추지 않습니다." in text
+    assert "실제 차단·캡차·승인 등 다른 중단 사유가 우선합니다." in text
+    assert text.endswith("모든 금지 범위에서 수집·반복 크롤은 하지 마세요.")
+    assert "사용자 확인" not in text and "확인 뒤에만" not in text
     assert len(text) < 700  # 짧게

@@ -126,3 +126,13 @@ def test_reasons_are_control_vocabulary():
 
     assert set(sb.REASONS) <= CONTROL_VOCABULARY["reason"]
     assert all(control_value("reason", r) for r in sb.REASONS)
+
+
+def test_robots_is_not_a_batch_stop_reason():
+    """WS-108: 생산자가 없는 robots 사유는 묶음 어휘와 가림 예외 양쪽에서 빠진다. 재시도 사유·관찰 신호 키는 그대로."""
+    from security.public_url import CONTROL_VOCABULARY, control_value
+
+    assert "robots" not in sb.REASONS and "robots" not in sb.DETAILS
+    assert "robots" not in CONTROL_VOCABULARY["reason"] and not control_value("reason", "robots")
+    assert control_value("reason", "robots_not_confirmed")
+    assert "robots" in sb._OBS_KEYS and "robots" in sb._SIGNAL_KEYS

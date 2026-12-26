@@ -15,7 +15,7 @@
 
 agent-browser는 **캡차 자동 풀이·Cloudflare/Akamai 등의 확인 화면 통과·IP 프록시 순환·자동화 지문 숨기기를 하지 않습니다.** `challenge`가 `null`이 아니면 부르는 에이전트가 사람에게 넘길지 판단하십시오.
 
-**차단 시 흐름 — 사람 인계 안내(`data.handoff`, WS-63).** 보안 업체 차단·확인 화면(Cloudflare·Akamai·캡차 위젯·네이버 보안 확인 등)으로 판정된 응답에는 `data.handoff = {"suggested": true, "reason": "<challenge kind>", "tool": "browser_control_request", "available": <bool>, "steps": [...]}`가 붙고 `data.hint` 끝에 "보안 확인/차단 — 우회하지 않음. data.handoff 참고"가 한 번 덧붙습니다. `available`은 이 serve가 조작권 인계를 지원하는지(사람이 볼 창이 있는 `human`·`on-demand`·`user-chrome`)입니다. `true`면 사용자에게 사이트가 자동 브라우저를 막았다고 알리고 동의를 받은 뒤 `browser_control_request`(reason에 사이트·목적) → `browser_control_wait` → 사람이 창에서 직접 확인을 통과하고 release하면 같은 탭을 다시 관찰·추출합니다. `false`(창 없는 serve)면 우회하지 말고 사용자에게 링크를 직접 열어 확인하도록 안내합니다. 도구는 **창을 자동으로 열거나 재시도하지 않습니다** — 사람이 요청하기 전까지 headless 그대로입니다. 문장은 고정이고 페이지 글자는 싣지 않습니다(IPI 검사 제외 키). 상태 코드+짧은 본문만으로 잡은 일반 거부(`vendor: generic`, 이유 `HTTP …`)·401·429·robots 금지에는 붙지 않습니다(각자 기존 안내). 인계 절차는 [human-handoff.md](human-handoff.md).
+**차단 시 흐름 — 사람 인계 안내(`data.handoff`, WS-63).** 보안 업체 차단·확인 화면(Cloudflare·Akamai·캡차 위젯·네이버 보안 확인 등)으로 판정된 응답에는 `data.handoff = {"suggested": true, "reason": "<challenge kind>", "tool": "browser_control_request", "available": <bool>, "steps": [...]}`가 붙고 `data.hint` 끝에 "보안 확인/차단 — 우회하지 않음. data.handoff 참고"가 한 번 덧붙습니다. `available`은 이 serve가 조작권 인계를 지원하는지(사람이 볼 창이 있는 `human`·`on-demand`·`user-chrome`)입니다. `true`면 사용자에게 사이트가 자동 브라우저를 막았다고 알리고 동의를 받은 뒤 `browser_control_request`(reason에 사이트·목적) → `browser_control_wait` → 사람이 창에서 직접 확인을 통과하고 release하면 같은 탭을 다시 관찰·추출합니다. `false`(창 없는 serve)면 우회하지 말고 사용자에게 링크를 직접 열어 확인하도록 안내합니다. 도구는 **창을 자동으로 열거나 재시도하지 않습니다** — 사람이 요청하기 전까지 headless 그대로입니다. 문장은 고정이고 페이지 글자는 싣지 않습니다(IPI 검사 제외 키). 상태 코드+짧은 본문만으로 잡은 일반 거부(`vendor: generic`, 이유 `HTTP …`)·401·429에는 붙지 않고, `data.robots.disallowed=true`가 함께 실린 응답에서도 뺍니다(각자 기존 안내. 직접 조작할 사이트 인계는 robots와 무관하게 남습니다). 인계 절차는 [human-handoff.md](human-handoff.md).
 
 403의 짧은 차단 본문이나 401 응답이
 robots 일반 허용과 함께 나오면 `data.hint`로 서버 차단·인증 필요를 알립니다(401 자체는 `challenge`가 아님). 429는 속도 제한 안내와
@@ -136,11 +136,13 @@ PerplexityBot·Perplexity-User 중 이 경로의 **명시적 Allow**가 이긴 �
 명시적 봇 허용으로 세지 않습니다. `content_signal`은 Content-Signal 값 원문을 제어·방향·보이지 않는
 서식 문자 제거와 공백 정리 후 최대 256자로 제공하며 권한으로 해석하지 않습니다.
 `rule`은 일치한 규칙을 최대 80자로 정리한 것이고, `robots_url`은 해당
-출처의 robots.txt 주소입니다. 신호 없는 일반 허용·판정 불가이면 키 자체가 없습니다. **이 신호는 이동을 막지 않습니다.**
+출처의 robots.txt 주소입니다. 신호 없는 일반 허용·판정 불가이면 키 자체가 없습니다. **이 신호는 이동도 묶음(`browser_batch`)도 막지 않습니다.**
 계속할지는 사용자의 뜻에 따라 부르는 에이전트가 판단합니다.
 금지 신호(`scope`가 `none`이 아님)에는 `user_request` 고정 안내가 붙습니다(허용·`none`·판정 불가면 생략, WS-54).
 `named_ai`: 사용자가 주소를 직접 주거나 콕 집어 요청한 **한 페이지 읽기**는 사람이 브라우저로 여는 것과 같아 진행해도 되고
-robots 신호를 한 줄로 알립니다. `all_bots`·`all_bots_and_named_ai`(`User-agent: *` 금지): 사용자 확인 전에는 진행하지 않습니다.
+robots 신호를 한 줄로 알립니다. `all_bots`·`all_bots_and_named_ai`(`User-agent: *` 금지): 사이트가 자동 접근을
+원하지 않는다는 뜻이며 이 신호만으로 접속 차단 여부를 알 수는 없습니다. 실제 차단·캡차·승인 등 다른 중단 사유가 없으면 사용자 요청
+범위에서 진행하고 결과에 `note`를 그대로 한 줄로 알립니다(WS-108).
 어느 쪽이든 같은 사이트 여러 페이지를 스스로 도는 수집·반복 크롤은 하지 않습니다. 헤드리스 재시도 조건(`*` 기준)은 그대로입니다.
 
 브라우저와 같은 UA 및 기존 egress 프록시·가드로 출처(scheme·host·port)당 스트리밍으로 가져옵니다.
