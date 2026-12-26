@@ -76,6 +76,8 @@ class ToolsMixin:
     async def _server_tool_payload(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         """call_server_tool 본문(가리기 전 원문 응답)."""
         args = dict(arguments or {})
+        if self.vision_locate and name == self.FIND_TOOL:
+            return await self._find_tool(args)  # WS-109: 켜졌을 때만 — 꺼져 있으면 모르는 도구
         if name not in SERVER_TOOLS:
             return {"success": False, "error_code": ErrorCode.FEATURE_NOT_IMPLEMENTED.value,
                     "error_message": f"알 수 없는 툴: {name}"}
@@ -778,6 +780,11 @@ class ToolsMixin:
             manual = await self._manual_site_gate(action, params)
             if manual is not None:
                 return manual
+            if self.vision_locate:
+                # WS-109: 화면에서 찾은 좌표면 그 기록을 이 호출에 묶는다(다른 문서·잠긴 좌표는 여기서 거부).
+                stale = await self._found_point_enter(action, params)
+                if stale is not None:
+                    return stale
 
             # HITL 게이트: 고위험 액션은 모드에 따라 차단하거나 승인을 요구한다.
             self._pending_gate_basis = None
@@ -797,6 +804,7 @@ class ToolsMixin:
                 return await self._run_gated_action(name, arguments, action, params)
             finally:
                 self._gate_fence_end()
+                self._found_point_leave()
 
     async def _undeclared_refusal(self, name: str, arguments: Dict[str, Any],
                                   capture: Dict[str, Any]) -> Optional[ActionResult]:

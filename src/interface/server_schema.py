@@ -259,18 +259,53 @@ RECIPE_INSTRUCTIONS = (
 )
 
 
-def build_server_tools(recipes: bool = True) -> List[Dict[str, Any]]:
+#: 화면에서 위치 찾기(WS-109). `serve --vision-locate` 일 때만 목록·안내·직접 호출에 있다 — SERVER_TOOLS 에 넣지 않는다.
+FIND_TOOL = f"{TOOL_PREFIX}find_on_screen"
+FIND_SPEC: Dict[str, Any] = {
+    "description": (
+        "설명한 대상(query)의 클릭 좌표를 화면 이미지에서 찾습니다. 관찰·추출로 대상을 못 찾을 때(지도·차트·캔버스)만. "
+        "**현재 화면 이미지가 외부(OpenRouter 와 모델 제공사)로 전송됩니다** — 로그인된 화면이면 개인정보도 포함됩니다. "
+        "비밀번호·인증번호 화면과 캡차·차단 화면에서는 거부(우회 용도 아님). 결과 x·y·epoch 를 browser_click 에 그대로 넣으세요. "
+        "confirmed=false 면 누르기 전에 화면을 다시 확인하세요. 1시간 60회."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "minLength": 1, "maxLength": 256,
+                      "description": "찾을 대상 하나의 설명(예: 지도 확대(+) 버튼). 누르면 일어날 일을 숨기지 마세요"},
+            "workspace": {"type": "string"},
+        },
+        "required": ["query"],
+    },
+}
+#: MCP initialize 의 서버 instructions 한 줄 — 켜져 있을 때만.
+FIND_INSTRUCTIONS = (
+    f"{FIND_TOOL}: 관찰에 없는 대상(지도·차트·캔버스)의 좌표를 찾습니다. 화면 이미지가 OpenRouter 와 모델 제공사로 나갑니다"
+    "(로그인된 화면의 개인정보 포함). 캡차·차단 화면에는 쓰지 마세요. 돌려받은 x·y·epoch 로 바로 browser_click — 그사이 화면이 "
+    "바뀌었으면 거부되니 다시 찾으세요. 같은 대상은 같은 말로 다시 찾으세요(다른 말로 같은 자리가 나오면 그 좌표는 잠깁니다)."
+)
+
+
+def server_tool_spec(name: str, vision_locate: bool = False) -> Optional[Dict[str, Any]]:
+    """서버 도구 정의 한 건(켜진 선택 도구 포함). 없거나 꺼져 있으면 None — 목록·인자 검사·호출 분기가 모두 이것을 본다."""
+    if name == FIND_TOOL:
+        return FIND_SPEC if vision_locate else None
+    return SERVER_TOOLS.get(name)
+
+
+def build_server_tools(recipes: bool = True, vision_locate: bool = False) -> List[Dict[str, Any]]:
     """계약 밖 서버 도구 정의(WS-29). 액션 툴 목록(build_all_tools)과 합쳐 tools/list 가 된다.
 
-    recipes=False(serve --no-recipes)면 레시피 도구(WS-38)를 뺀다.
+    recipes=False(serve --no-recipes)면 레시피 도구(WS-38)를 뺀다. vision_locate=True 면 화면 찾기(WS-109)를 더한다.
     """
-    return [{"name": name, **spec} for name, spec in SERVER_TOOLS.items()
-            if recipes or name != RECIPE_TOOL]
+    names = [*SERVER_TOOLS, FIND_TOOL]
+    specs = [(name, server_tool_spec(name, vision_locate)) for name in names if recipes or name != RECIPE_TOOL]
+    return [{"name": name, **spec} for name, spec in specs if spec is not None]
 
 
-def build_listed_tools(recipes: bool = True) -> List[Dict[str, Any]]:
+def build_listed_tools(recipes: bool = True, vision_locate: bool = False) -> List[Dict[str, Any]]:
     """MCP tools/list 전체 = 액션 툴 19종 + 서버 도구."""
-    return build_all_tools() + build_server_tools(recipes)
+    return build_all_tools() + build_server_tools(recipes, vision_locate)
 
 
 #: WS-95b(#278): 액션 도구가 계약 밖에서 받는 서버 경계 키 — approval_id(WS-29, 모든 액션)·to_main(WS-30, switch_frame).
@@ -278,22 +313,22 @@ def build_listed_tools(recipes: bool = True) -> List[Dict[str, Any]]:
 _ACTION_BOUNDARY_KEYS: Dict[ActionType, Tuple[str, ...]] = {ActionType.SWITCH_FRAME: ("to_main",)}
 
 
-def declared_args(name: str) -> Optional[Tuple[str, ...]]:
+def declared_args(name: str, vision_locate: bool = False) -> Optional[Tuple[str, ...]]:
     """도구가 받는 인자 이름(선언 순서). 액션 = 계약 모델 필드 + 서버 경계 키, 서버 도구 = 스키마 properties. 모르는 도구 None."""
     action = action_from_tool(name)
     if action is not None:
         model = ACTION_INPUT_MAP.get(action)
         fields = tuple(model.model_fields) if model is not None else ()
         return fields + _ACTION_BOUNDARY_KEYS.get(action, ()) + ("approval_id",)
-    spec = SERVER_TOOLS.get(name)
+    spec = server_tool_spec(name, vision_locate)
     if spec is None:
         return None
     return tuple(spec["inputSchema"].get("properties", {}))
 
 
-def undeclared_keys(name: str, keys: Any) -> List[Any]:
+def undeclared_keys(name: str, keys: Any, vision_locate: bool = False) -> List[Any]:
     """WS-95b: 이 도구에 선언되지 않은 인자 키(입력 순서). 모르는 도구는 빈 목록(알 수 없는 툴 거부는 따로)."""
-    allowed = declared_args(name)
+    allowed = declared_args(name, vision_locate)
     if allowed is None:
         return []
     return [k for k in keys if k not in allowed]

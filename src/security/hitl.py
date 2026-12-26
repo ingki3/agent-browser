@@ -704,6 +704,10 @@ class ActionContext:
     signals: Tuple[Tuple[str, str], ...] = ()
     #: 판정 근거에 덧붙일 사실(좌표 해석 결과 등) — 판정에는 쓰지 않는다.
     basis_extra: Dict[str, Any] = field(default_factory=dict)
+    #: WS-109: 화면에서 찾은 좌표의 클릭이면 그 **설명만으로** 본 위험 등급과 걸린 고정 낱말(설명 원문은 싣지 않는다).
+    #: None 이면 찾기와 무관한 호출. 값이 있으면 고위험은 사전승인으로 열리지 않는다(사람 승인만).
+    found_risk: Optional[RiskLevel] = None
+    found_keyword: str = ""
 
 
 @dataclass
@@ -816,8 +820,20 @@ def _effective_signals(ctx: ActionContext) -> List[Tuple[str, str]]:
     return out
 
 
+_RISK_ORDER = (RiskLevel.LOW, RiskLevel.MEDIUM, RiskLevel.HIGH)
+
+
 def assess_risk(ctx: ActionContext) -> RiskAssessment:
-    """위험 등급 + 판정 근거. 고위험 키워드는 이름·셀렉터·부가정보 다음 문맥 신호 순서로 찾는다."""
+    """위험 등급 + 판정 근거. 화면에서 찾은 좌표면 페이지 판정과 설명만의 판정 중 높은 쪽(같으면 페이지 판정, WS-109)."""
+    assessed = _assess_target(ctx)
+    if ctx.found_risk is None or _RISK_ORDER.index(ctx.found_risk) <= _RISK_ORDER.index(assessed.risk):
+        return assessed
+    return RiskAssessment(ctx.found_risk, f"화면에서 찾은 대상의 설명에서 위험 키워드 '{ctx.found_keyword}' 탐지",
+                          _basis(ctx, ctx.found_keyword, "found_description"))
+
+
+def _assess_target(ctx: ActionContext) -> RiskAssessment:
+    """대상(이름·셀렉터·문맥)만 본 판정. 고위험 키워드는 이름·셀렉터·부가정보 다음 문맥 신호 순서로 찾는다."""
     if ctx.unresolved_target:
         return RiskAssessment(
             RiskLevel.HIGH,
@@ -926,7 +942,7 @@ class HITLGate:
 
         # --- 고위험 ---
         if self.mode is ExecutionMode.UNATTENDED:
-            if self._is_pre_approved(ctx):
+            if ctx.found_risk is None and self._is_pre_approved(ctx):
                 return HITLDecision(
                     allowed=True,
                     risk=risk,

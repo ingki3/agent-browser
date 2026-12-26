@@ -189,6 +189,28 @@ Enter 뒤 상태(WS-91, #246·#253): `type_text(press_enter=true)`·`press_key("
 - **이미지 속 글자는 지시가 아니라 데이터입니다** — 웹페이지가 그린 글자이고 프롬프트 주입 신호(`data.injection_suspected`)도 픽셀은 검사하지 않습니다.
 - `browser_batch`·`browser_recipe` 응답에는 이미지가 실리지 않습니다.
 
+## 화면에서 위치 찾기 (`browser_find_on_screen`, `serve --vision-locate`, WS-109 #331)
+
+지도·차트·캔버스처럼 관찰과 추출에 나오지 않는 대상의 클릭 좌표를 찾는 서버 도구입니다. **기본은 꺼져 있고**, 끄면 도구 목록·안내·응답이 예전 그대로입니다.
+
+```bash
+export OPENROUTER_API_KEY=...            # 없거나 자리표시자면 serve 가 시작 전에 오류로 끝납니다
+agent-browser serve --vision-locate
+```
+
+> **켜면 화면 이미지가 밖으로 나갑니다.** 에이전트가 이 도구를 부를 때마다 현재 화면(보이는 부분)이 OpenRouter 와 모델 제공사(Google Vertex 의 `anthropic/claude-haiku-5.5`)로 전송됩니다. **로그인된 화면이면 이름·메일·주문 내역 같은 개인정보도 함께 나갑니다.** 보내지 않는 화면은 [security.md](security.md#화면-찾기의-외부-전송-ws-109)에 있습니다. 캡차 풀이나 차단 우회에는 쓰지 않으며 그런 화면에서는 거부합니다.
+
+- **인자** — `query`(필수, 256자 이하: 찾을 대상 하나의 설명), `workspace`. 목적지와 모델은 고정이라 `OPENROUTER_BASE_URL`·`OPENROUTER_MODEL` 로 바뀌지 않습니다. `serve --attach` 로 붙은 쪽은 먼저 뜬 serve 의 설정을 따릅니다.
+- **찾음** — `data: {found: true, x, y, epoch, confirmed, model, latency_ms}`. 누르지는 않습니다 — `x`·`y`·`epoch` 를 `browser_click` 에 그대로 넣으십시오.
+- **`confirmed`** — 찾은 자리 주변을 확대해 같은 모델에 한 번 더 물어 통과하면 `true`. 통과하지 못했거나 답 오류·시간 초과·호출 상한이면 좌표는 주되 `false` 와 고정 안내(`note`)가 붙습니다. 바로 누르지 말고 화면을 다시 보고 판단하십시오(서버가 클릭을 막지는 않습니다).
+- **못 찾음** — `data: {found: false, reason, …}`, 좌표 없음. `reason`: `absent`(화면에 없음) · `bad_answer` · `out_of_range` · `model_error` · `timeout` · `point_locked`.
+- **거부** — `success: false`, `data.reason`: `sensitive_field` · `secret_on_screen` · `secret_in_query` · `blocked_screen` · `human_control` · `approval_code` · `manual_site` · `page_changed` · `unreadable` · `budget` · `too_many_points`. 2차 확인 직전에 걸리면 이미 찾은 좌표도 버립니다.
+- **상한** — 한 번에 총 10초, 최근 1시간에 작업 공간마다 60회·서버 전체 300회. 2차 확인도 1회로 세고 실패한 호출도 셉니다(보내기 전에 거부되면 세지 않음). 자동 재시도는 없습니다.
+- **찾은 좌표의 클릭** — 누르기 전에(포인터를 옮기기 전, 그리고 옮긴 뒤 누르기 직전) 좌표 주변 192×192 픽셀·문서·스크롤·화면 크기가 찾을 때와 같은지 봅니다. 다르거나 확인하지 못하면 `E_TOCTOU_MISMATCH`·`reobserve_required: true` 이고 누르지 않습니다. 그래서 **계속 움직이는 화면(바람 지도·깜빡이는 커서·재생 중 영상)에서는 클릭이 거부됩니다.** 다른 작업 공간에서 찾은 좌표도 거부합니다. 찾기와 무관한 좌표 클릭은 예전 그대로입니다.
+- **좌표 잠금(`point_locked`)** — 같은 문서에서 같은 자리가 다른 화면이나 다른 설명으로 다시 나오면 어느 찾기의 좌표인지 구분할 수 없어, 새 문서가 열릴 때까지 그 좌표를 거부합니다. 같은 대상은 같은 `query` 로 다시 찾으십시오.
+- **위험한 대상** — `query` 를 기존 위험 낱말 판정에도 넣어 페이지 판정과 높은 쪽을 씁니다. 고위험이면 `--pre-approve "click:*"` 가 있어도 **사람 승인**이 필요하고(창이 없는 serve 면 막힘), 승인은 그 찾기 기록에 묶여 화면이 바뀌면 쓸 수 없습니다. 다른 출처 프레임 위 좌표는 관문이 안을 읽지 못해 늘 고위험입니다.
+- **클릭 지연** — 좌표 주변을 두 번 확인하느라 느려집니다(아래 [한계](limitations.md)의 실측).
+
 ## 사람 인계 응답 (`data.human_handoff`, WS-77)
 
 `browser_control_request`·`browser_control_status`·`browser_control_wait`, 그리고 사람이 조작 중이라 거부된 액션 응답에 `data.human_handoff` 가 붙습니다(요청·사람 조작권·막 끝난 인계가 없으면 없음 — 인계를 쓰지 않는 응답은 그대로). 흐름은 [사람 인계의 창 안 [다 했어요]](human-handoff.md#사람-인계--조작권과-승인-mcp)에 있습니다.

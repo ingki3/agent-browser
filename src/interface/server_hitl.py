@@ -439,6 +439,8 @@ class HitlMixin:
         if target.get("fresh"):
             # WS-56 R1 B1: 이름·role·css 가 같아도 증표 발급(승인 요청) 때 잡은 그 노드여야 한다.
             target = await self._pinned_check(self._approval_pins().get(approval_id), params)
+        if target.get("fresh"):
+            target = await self._found_point_fresh(target)  # WS-109: 증표를 쓰기 전에 화면도 그때 그 화면인가
         if not target.get("fresh"):
             refused = self._error_result(
                 action,
@@ -594,6 +596,7 @@ class HitlMixin:
             unresolved_target=unresolved,
             signals=signals,
             basis_extra=basis_extra,
+            **self._found_point_risk(),
         )
 
     async def _gate_target(self, action: ActionType, params: Dict[str, Any]) -> Any:
@@ -789,7 +792,7 @@ class HitlMixin:
         반환: None = 증표로 통과, ActionResult = 대상이 승인 때와 달라 거부,
         (발급한 증표, data.approval, 거부된 증표 사유 또는 None) = 차단 결과에 싣는다.
         """
-        components = self._approval_components(action, params, dict(decision.basis))
+        components = self._approval_components(action, params, self._found_point_basis(decision.basis))
         rejected: Optional[Dict[str, Any]] = None
         if approval_id:
             passed = await self._use_approval(str(approval_id), action, params, components)
@@ -801,7 +804,7 @@ class HitlMixin:
                 return passed
             rejected = passed
         ap = self.hub.issue_approval(components, {
-            "target": element_name or selector,
+            "target": self._found_point_label() or element_name or selector,
             "reason": decision.reason,
             "domain": self._current_domain(),
         })
@@ -843,7 +846,9 @@ class HitlMixin:
             data["approval"] = approval
         approval_id_hint = ap.approval_id if ap is not None else ""
         code = decision.error_code or ErrorCode.HITL_UNATTENDED_BLOCKED
-        if code is ErrorCode.HITL_UNATTENDED_BLOCKED:
+        if self._found_point_label():
+            message += self._found_point_help(approval_id_hint)  # WS-109: 사전승인으로 열리지 않는다
+        elif code is ErrorCode.HITL_UNATTENDED_BLOCKED:
             # WS-30 항목 5: 에이전트가 "어떻게 승인하나요?"로 멈추지 않게, 사람(운영자)이
             # 할 수 있는 해결 경로만 알린다 — 다른 도구로 돌아가는 방법은 알리지 않는다.
             hint = pre_approve_hint(action, element_name)

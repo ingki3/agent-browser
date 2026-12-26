@@ -54,6 +54,7 @@ from actions.covered_click import (
     parse_judge,
     public_error_text,
 )
+from actions.found_point import CLICKING, FoundPoint, screen_changed
 from actions.healing import (
     FailurePhase,
     HealingCandidate,
@@ -8325,6 +8326,13 @@ class ActionDispatcher:
         if refused is not None:
             return refused
 
+        # WS-109: 화면에서 찾은 좌표면 옮기기 전에, 그리고 옮긴 뒤 누르기 직전에 그때 그 화면인지 본다(그 밖의 좌표는 추가 왕복 0).
+        found = CLICKING.get()
+        if found is not None:
+            refused = await self._found_point_refusal(action, found)
+            if refused is not None:
+                return refused
+
         before = await self._capture_state(page)
         button = params.get("button", "left")
         refused = await self._manual_site_refusal(action, params)  # WS-64 R1 B1: 포인터 입력 직전 재판정
@@ -8349,8 +8357,17 @@ class ActionDispatcher:
         stray: Optional[str] = None
         try:
             if pin is not None:
-                stray = await self._pinned_press(page, pin, button,
-                                                 before=lambda: self._manual_guard(action, params))
+                stray = await self._pinned_press(page, pin, button, before=self._press_guard(action, params, found))
+            elif found is not None:
+                guard = self._press_guard(action, params, found)
+                await self._manual_guard(action, params)
+                await page.mouse.move(x, y)
+                await page.evaluate(_SETTLE_FRAMES_JS)  # hover 가 화면에 반영된 뒤 비교한다
+                await guard()
+                await page.mouse.down(button=button)
+                await guard()
+                await page.mouse.up(button=button)
+                self._fence_disarm()
             elif self._manual_active():
                 # WS-64 R2 B1: mouse.click 과 같은 입력(이동·누름·뗌)을 단계마다 재판정 — 앞 단계 await 동안 목록 사이트로
                 # 바뀌면 다음 단계를 보내지 않는다(이미 누른 버튼은 떼지 않는다: 뗌도 목록 문서로 가는 입력).
@@ -8417,6 +8434,29 @@ class ActionDispatcher:
                 "silent": not post.satisfied,
             },
         )
+
+    async def _found_point_refusal(self, action: ActionType, found: FoundPoint) -> Optional[ActionResult]:
+        """WS-109: 화면에서 찾은 좌표의 주변·문서·스크롤이 찾을 때와 다르면(확인 실패 포함) 거부 결과. 발송 전에만 부른다."""
+        why = await screen_changed(self, found)
+        if why is None:
+            return None
+        return self._result(
+            success=False, action=action, retry_safe=True, error_code=ErrorCode.TOCTOU_MISMATCH, reobserve_required=True,
+            error_message=f"찾은 좌표의 화면이 그때와 달라 누르지 않았습니다({why}). 다시 관찰한 뒤 필요하면 다시 찾으세요.",
+        )
+
+    def _press_guard(self, action: ActionType, params: Dict[str, Any], found: Optional[FoundPoint]) -> Any:
+        """누름·뗌 바로 앞에서 차례로 부르는 관문. 찾은 좌표면 첫 번째(누름 앞)에서 화면을 마지막으로 비교한다."""
+        pending = [found] if found is not None else []
+
+        async def guard() -> None:
+            if pending:
+                refused = await self._fence_refusal(action) or await self._found_point_refusal(action, pending.pop())
+                if refused is not None:
+                    raise _ManualSiteRefused(refused)
+            await self._manual_guard(action, params)
+
+        return guard
 
     async def _pin_after_move(self, page: Any, pin: Any, params: Dict[str, Any]) -> Optional[str]:
         """R3 B1: 좌표로 마우스를 옮기고(hover 적용) 반영된 뒤 그 지점 노드가 승인 노드인가. 다르면 사유(누르지 않음)."""
