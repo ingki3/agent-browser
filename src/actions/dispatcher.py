@@ -8308,9 +8308,10 @@ class ActionDispatcher:
                 reobserve_required=True,
             )
 
+        found = CLICKING.get()
         viewport = page.viewport_size or {}
         vw, vh = viewport.get("width", 0), viewport.get("height", 0)
-        if vw and vh and (x >= vw or y >= vh):
+        if found is None and vw and vh and (x >= vw or y >= vh):  # 찾은 좌표면 아래 화면 비교가 '바뀐 화면'으로 거부한다
             return self._result(
                 success=False,
                 action=action,
@@ -8327,7 +8328,6 @@ class ActionDispatcher:
             return refused
 
         # WS-109: 화면에서 찾은 좌표면 옮기기 전에, 그리고 옮긴 뒤 누르기 직전에 그때 그 화면인지 본다(그 밖의 좌표는 추가 왕복 0).
-        found = CLICKING.get()
         if found is not None:
             refused = await self._found_point_refusal(action, found)
             if refused is not None:

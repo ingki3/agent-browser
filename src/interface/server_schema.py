@@ -281,8 +281,9 @@ FIND_SPEC: Dict[str, Any] = {
 #: MCP initialize 의 서버 instructions 한 줄 — 켜져 있을 때만.
 FIND_INSTRUCTIONS = (
     f"{FIND_TOOL}: 관찰에 없는 대상(지도·차트·캔버스)의 좌표를 찾습니다. 화면 이미지가 OpenRouter 와 모델 제공사로 나갑니다"
-    "(로그인된 화면의 개인정보 포함). 캡차·차단 화면에는 쓰지 마세요. 돌려받은 x·y·epoch 로 바로 browser_click — 그사이 화면이 "
-    "바뀌었으면 거부되니 다시 찾으세요. 같은 대상은 같은 말로 다시 찾으세요(다른 말로 같은 자리가 나오면 그 좌표는 잠깁니다)."
+    "(로그인된 화면의 개인정보 포함). 캡차·차단 화면에는 쓰지 마세요. confirmed:true 면 돌려받은 x·y·epoch 로 "
+    "browser_click. confirmed:false 면 누르기 전에 먼저 browser_take_screenshot 으로 화면을 다시 보고 대상이 맞을 때만 누르세요. "
+    "그사이 화면이 바뀌었으면 거부되니 다시 찾으세요. 같은 대상은 같은 말로 다시 찾으세요(다른 말로 같은 자리가 나오면 그 좌표는 잠깁니다)."
 )
 
 

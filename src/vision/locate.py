@@ -11,11 +11,10 @@ from __future__ import annotations
 
 import base64
 import json
-import re
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Awaitable, Callable, Deque, Dict, Optional, Tuple
+from typing import Any, AsyncIterator, Awaitable, Callable, Deque, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -44,7 +43,20 @@ _CONFIRM_TEXT = (
     'JSON 하나만: {"match":true|false}\n목표: '
 )
 
-Check = Callable[[], Awaitable[None]]
+
+
+def _answer_format(name: str, properties: Dict[str, Any]) -> Dict[str, Any]:
+    """답을 이 키들만 가진 JSON 객체로 강제하는 요청 칸(strict). 읽는 쪽은 그래도 엄격하게 다시 본다."""
+    return {"type": "json_schema", "json_schema": {"name": name, "strict": True, "schema": {
+        "type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}}}
+
+
+_INTEGER = {"anyOf": [{"type": "integer"}, {"type": "null"}]}
+POINT_FORMAT = _answer_format("point", {"x": _INTEGER, "y": _INTEGER})
+MATCH_FORMAT = _answer_format("match", {"match": {"type": "boolean"}})
+
+#: 보내기 직전 확인. 막으면 SendRefused, 통과하면 본문을 쓰기 직전에 한 번 더 부를 **동기** 확인을 돌려준다.
+Check = Callable[[], Awaitable[Callable[[], None]]]
 
 
 class SendRefused(Exception):
@@ -80,18 +92,10 @@ def locate_config() -> LLMConfig:
 
 # -- 답 읽기 ------------------------------------------------------------------------------------------
 
-#: 답 전체를 감싼 코드 울타리 하나만 벗긴다(안쪽은 그대로 엄격하게 본다). 앞뒤에 다른 글자가 있으면 거부.
-_FENCE = re.compile(r"\A```(?:json)?[ \t]*\n(.*)\n```\Z", re.DOTALL)
-
-
 def _strict_object(text: Any, keys: Tuple[str, ...]) -> Optional[Dict[str, Any]]:
-    """text 전체가 정확히 keys 만 가진 JSON 객체 하나일 때만 돌려준다(중복 키·앞뒤 글자·다른 키는 거부)."""
+    """text 전체가 정확히 keys 만 가진 JSON 객체 하나일 때만 돌려준다(중복 키·앞뒤 글자·코드 울타리·다른 키는 거부)."""
     if not isinstance(text, str):
         return None
-    body = text.strip()
-    fenced = _FENCE.match(body)
-    if fenced:
-        body = fenced.group(1).strip()
 
     def pairs(items: Any) -> Dict[str, Any]:
         if sorted(k for k, _ in items) != sorted(keys):
@@ -99,7 +103,7 @@ def _strict_object(text: Any, keys: Tuple[str, ...]) -> Optional[Dict[str, Any]]
         return dict(items)
 
     try:
-        out = json.loads(body, object_pairs_hook=pairs)
+        out = json.loads(text, object_pairs_hook=pairs)
     except (ValueError, RecursionError):
         return None
     return out if isinstance(out, dict) else None
@@ -154,7 +158,7 @@ class CallBudget:
         return slot
 
     def refund(self, slot: Tuple[float, str]) -> None:
-        """보내기 직전 확인이 막아 한 바이트도 나가지 않은 예약만 돌려준다."""
+        """보내기 직전 확인이 막아 본문(그림·설명)이 나가지 않은 예약만 돌려준다."""
         try:
             self._calls.remove(slot)
         except ValueError:
@@ -178,14 +182,18 @@ class CallBudget:
 
 
 class _GatedBody(httpx.AsyncByteStream):
-    """확인을 통과하기 전에는 본문을 내주지 않는다 — 전송 계층이 경계 신호를 주지 않아도 그림이 나가지 않는다."""
+    """확인을 통과하기 전에는 본문을 내주지 않는다 — 전송 계층이 경계 신호를 주지 않아도 그림이 나가지 않는다.
 
-    def __init__(self, inner: Any, passed: Callable[[], bool]) -> None:
-        self._inner, self._passed = inner, passed
+    요청 머리를 쓰는 동안에도 등록 비밀·서버 상태가 바뀔 수 있어, 그림과 설명이 든 본문 바로 앞에서 동기 확인을 다시 한다."""
+
+    def __init__(self, inner: Any, recheck: Callable[[], Optional[Callable[[], None]]]) -> None:
+        self._inner, self._recheck = inner, recheck
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
-        if not self._passed():
+        recheck = self._recheck()
+        if recheck is None:
             raise SendRefused("unreadable")
+        recheck()
         async for chunk in self._inner:
             yield chunk
 
@@ -196,17 +204,17 @@ class _GatedTransport(httpx.AsyncHTTPTransport):
     check: Optional[Check] = None
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        check, state = self.check, {"ok": False}
+        check = self.check
+        passed: List[Callable[[], None]] = []
 
         async def trace(name: str, info: Any) -> None:
-            if name == "http11.send_request_headers.started" and not state["ok"]:
+            if name == "http11.send_request_headers.started" and not passed:
                 if check is None:
                     raise SendRefused("unreadable")
-                await check()
-                state["ok"] = True
+                passed.append(await check())
 
         request.extensions = {**request.extensions, "trace": trace}
-        request.stream = _GatedBody(request.stream, lambda: state["ok"])
+        request.stream = _GatedBody(request.stream, lambda: passed[0] if passed else None)
         return await super().handle_async_request(request)
 
 
@@ -223,11 +231,11 @@ class PixelLocator(OpenRouterClient):
                                          headers=self._headers(), transport=self._transport)
         return self
 
-    async def _ask(self, png: bytes, text: str, max_tokens: int, check: Check) -> Any:
+    async def _ask(self, png: bytes, text: str, max_tokens: int, answer_format: Dict[str, Any], check: Check) -> Any:
         """그림 한 장 + 글 하나를 보내고 답 글자를 돌려준다. 실패·잘린 답은 None. 막히면 SendRefused(전송 0)."""
         payload = {
             "model": MODEL, "temperature": 0, "max_tokens": max_tokens, "usage": {"include": True},
-            "reasoning": {"enabled": False}, "provider": PROVIDER,
+            "reasoning": {"enabled": False}, "provider": PROVIDER, "response_format": answer_format,
             "messages": [{"role": "user", "content": [
                 {"type": "image_url",
                  "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode("ascii")}},
@@ -255,8 +263,9 @@ class PixelLocator(OpenRouterClient):
                 self.calls.note(data)
 
     async def locate(self, png: bytes, width: int, height: int, query: str, check: Check) -> Answer:
-        text = await self._ask(png, _FIND_TEXT.format(w=width, h=height, mx=width - 1, my=height - 1) + query, 400, check)
+        text = await self._ask(png, _FIND_TEXT.format(w=width, h=height, mx=width - 1, my=height - 1) + query, 400,
+                               POINT_FORMAT, check)
         return Answer(why="model_error") if text is None else parse_point(text, width, height)
 
     async def confirm(self, png: bytes, query: str, check: Check) -> bool:
-        return parse_match(await self._ask(png, _CONFIRM_TEXT + query, 100, check))
+        return parse_match(await self._ask(png, _CONFIRM_TEXT + query, 100, MATCH_FORMAT, check))

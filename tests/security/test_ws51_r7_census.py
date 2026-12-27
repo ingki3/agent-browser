@@ -96,6 +96,7 @@ KEYS = {
     ("why", "interface/server_find.py"): (NOT_OUT, "WS-109 찾기 한 번의 내부 상태 — 응답 칸은 reason(어휘)"),
     ("model", "interface/server_find.py"): (FREE, "WS-109 data.model — 고정 모델 이름(면제 없음)"),
     ("model", "vision/locate.py"): (NOT_OUT, "WS-109 OpenRouter 요청 본문"),
+    ("name", "vision/locate.py"): (NOT_OUT, "WS-109 OpenRouter 요청 본문(response_format 스키마 이름)"),
     # WS-73 browser_batch: 단계 args 를 계약 모델로 미리 검증할 때 넣는 자리표시 id(응답에 싣지 않음)
     ("element_id", "interface/server_batch.py"): (NOT_OUT, "server_batch._check_contract_args 검증용 자리표시(@e1)"),
     ("target_element_id", "interface/server_batch.py"): (NOT_OUT, "server_batch._check_contract_args 검증용 자리표시(@e1)"),

@@ -70,6 +70,8 @@ class ToolsMixin:
             except WorkspaceNameError as exc:
                 return {"success": False, "error_code": ErrorCode.TAB_NOT_FOUND.value, "error_message": str(exc)}
             with self._call_scope(workspace):
+                if name == self.FIND_TOOL and self.vision_locate:  # WS-109: 켜졌을 때만 — 꺼져 있으면 모르는 도구
+                    return public_payload(await self._find_tool(arguments))  # 꼬리 정리도 이 도구의 시간 상한 안에서 기다린다
                 await self._retry_settled()
                 return public_payload(await self._server_tool_payload(name, arguments))
 
@@ -77,8 +79,6 @@ class ToolsMixin:
         """call_server_tool 본문(가리기 전 원문 응답)."""
         args = dict(arguments or {})
         if name not in SERVER_TOOLS:
-            if name == self.FIND_TOOL and self.vision_locate:
-                return await self._find_tool(args)  # WS-109: 켜졌을 때만 — 꺼져 있으면 모르는 도구
             return {"success": False, "error_code": ErrorCode.FEATURE_NOT_IMPLEMENTED.value,
                     "error_message": f"알 수 없는 툴: {name}"}
         extra = undeclared_keys(name, args)

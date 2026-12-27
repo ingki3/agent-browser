@@ -20,8 +20,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from actions.page_image import MAX_FRAMES, _Surveyor
 from browser.challenge import STRICT_PROBE_EXPRESSION, detect_challenge_strict
 
-#: 이 화면을 보내지 않는 칸 이름(비밀번호·인증번호). 카드번호·아이디 등 다른 민감 칸은 캡처가 가린 채로 나간다.
-_WORDS = ("비밀번호", "패스워드", "인증번호", "인증 번호", "보안코드", "보안 코드", "일회용 비밀")
+#: 이 화면을 보내지 않는 칸 이름(비밀번호·인증번호) — 띄어쓰기를 뺀 꼴로 찾는다. 카드번호·아이디 등 다른 민감 칸은 캡처가 가린 채로 나간다.
+_WORDS = ("비밀번호", "패스워드", "인증번호", "인증코드", "보안코드", "일회용비밀")
 _TOKENS = frozenset({"password", "passwd", "pwd", "pw", "passcode", "otp"})
 _PAIRS = frozenset({("verification", "code"), ("security", "code"), ("one", "time")})
 _AUTOCOMPLETE = frozenset({"one-time-code", "current-password", "new-password"})
@@ -156,7 +156,8 @@ _WATCH_FN = r"""function (mode, gen, wantText, ...closed) {
       }
       if (wantText) sayRoot(root);
     }
-    const out = {why: st.why, fields: st.fields, text: st.text.join("\u0001"), w: innerWidth, h: innerHeight, probe: __PROBE__};
+    const out = {why: st.why, fields: st.fields, text: st.text.join("\u0001"), w: innerWidth, h: innerHeight, probe: __PROBE__,
+                 status: (performance.getEntriesByType("navigation")[0] || {}).responseStatus};
     st.fields = []; st.text = []; st.chars = 0;
     return out;
   };
@@ -173,7 +174,7 @@ def blocks_sending(entry: Dict[str, Any]) -> bool:
     if _AUTOCOMPLETE & set(str(entry.get("autocomplete") or "").lower().split()):
         return True
     for text in entry.get("texts") or ():
-        norm, tokens = normalize_gate_text(str(text)), class_tokens(str(text))
+        norm, tokens = normalize_gate_text(str(text)).replace(" ", ""), class_tokens(str(text))
         if any(word in norm for word in _WORDS) or _TOKENS & set(tokens) or _PAIRS & set(zip(tokens, tokens[1:])):
             return True
     return False
@@ -186,8 +187,8 @@ class PageReading:
     why: str = ""
     protected: bool = False
     secret: bool = False
-    #: 최상위와 보이는 자식 프레임 각각의 (차단·캡차 확인 식의 값, 최상위인가).
-    probes: List[Tuple[Any, bool]] = field(default_factory=list)
+    #: 최상위와 보이는 자식 프레임 각각의 (차단·캡차 확인 식의 값, 최상위인가, 그 문서를 받은 HTTP 상태 — 0 은 응답 없는 문서).
+    probes: List[Tuple[Any, bool, Any]] = field(default_factory=list)
     #: 모든 프레임의 (frameId, loaderId).
     frames: Tuple[Tuple[str, str], ...] = ()
 
@@ -307,11 +308,12 @@ class ScreenWatch:
             out.protected = out.protected or any(blocks_sending(e) for e in got["fields"])
             fresh.append(got["text"])
             if index == 0 or (got["w"] > 0 and got["h"] > 0):
-                out.probes.append((got["probe"], index == 0))
-        out.secret = self._has_secret(fresh)
+                out.probes.append((got["probe"], index == 0, got.get("status")))
+        out.secret = self.has_secret(fresh)
         return out
 
-    def _has_secret(self, fresh: List[str]) -> bool:
+    def has_secret(self, fresh: List[str]) -> bool:
+        """새로 읽은 글자(등록 판이 바뀌었으면 지금까지 읽은 글자 전부)에 등록된 비밀이 있는가."""
         from security import secret_registry
 
         self._texts += fresh
@@ -324,12 +326,17 @@ class ScreenWatch:
 
 
 async def blocked_screen(page: Any, reading: PageReading, status: Optional[int]) -> Optional[bool]:
-    """차단·캡차 화면(보이는 프레임 하나라도)이면 True, 아니면 False, 판정 불가면 None. status 는 최상위 문서 상태."""
-    for value, top in reading.probes:
+    """차단·캡차 화면(보이는 프레임 하나라도)이면 True, 아니면 False, 판정 불가면 None. 받아 둔 판독만 본다(기다림 없음).
+
+    status 는 최상위 문서 상태(서버의 탭별 기록). 자식 프레임은 그 문서 자신의 이동 기록이 알려 주는 상태를 쓴다 — 같은 프레임의
+    다른 문서와 섞이지 않는다."""
+    for value, top, own in reading.probes:
+        if not top and type(own) is not int:
+            return None
         async def probe(_expression: str, value: Any = value) -> Any:
             return value
 
-        found = await detect_challenge_strict(page, last_status=status if top else None, isolated=probe)
+        found = await detect_challenge_strict(page, last_status=status if top else own, isolated=probe)
         if found is None:
             return None
         if found.detected:

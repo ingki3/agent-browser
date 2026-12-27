@@ -4,7 +4,8 @@
 찾은 좌표면 (1) 설명으로 본 위험 등급을 더하고 (2) 사람 승인을 그 발행 기록에 묶고 (3) 그때 그 화면일 때만 누른다.
 
 그림이 나가는 길은 여기 하나다. 보내기 직전마다(1차·2차 확인 각각) `_find_check` 를 통과해야 하고, 하나라도 걸리거나 확인하지
-못하면 보내지 않는다. 응답에는 고정 문구만 싣는다 — 모델이 쓴 글자·설명 원문·예외 본문은 어디에도 남기지 않는다.
+못하면 보내지 않는다. 기다림이 필요한 확인을 먼저 끝내고 화면·서버 상태는 맨 뒤에 본다. 도구 호출 전체(준비·차례 기다림·발행 포함)는
+`TOTAL_TIMEOUT_S` 안에 끝난다. 응답에는 고정 문구만 싣는다 — 모델이 쓴 글자·설명 원문·예외 본문은 어디에도 남기지 않는다.
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Awaitable, Callable, Dict, Optional
 
 from actions.found_point import (
     CLICKING,
@@ -37,6 +38,8 @@ logger = logging.getLogger("interface.mcp_server")
 MAX_QUERY_CHARS = 256
 #: 감시 해제(정리)를 기다리는 상한(초).
 _END_TIMEOUT_S = 1.0
+#: 좌표를 받은 뒤 발행·정리에 남겨 두는 시간(초) — 전체 상한에서 모델 단계가 쓰지 않는 몫.
+_ISSUE_RESERVE_S = 0.5
 
 #: 보내지 않은 이유(고정 어휘) → (오류 코드, 고정 문구).
 REFUSALS: Dict[str, tuple] = {
@@ -95,7 +98,11 @@ class FindMixin:
         """browser_find_on_screen. 입력 검증은 준비(브라우저 시작·창 전환) 앞에서 끝낸다."""
         from interface.on_demand import SWITCH_WAIT_S
         from security.secret_registry import mask_registered
-        from vision.locate import VisionKeyMissing
+        from vision.locate import MODEL, TOTAL_TIMEOUT_S, VisionKeyMissing
+
+        started = time.monotonic()
+        end = started + TOTAL_TIMEOUT_S
+        args = dict(args or {})
 
         def failed(code: ErrorCode, message: str) -> Dict[str, Any]:
             return {"success": False, "error_code": code.value, "error_message": message}
@@ -116,41 +123,80 @@ class FindMixin:
         if mask_registered(query) != query:
             return self._find_refused("secret_in_query")
 
-        if self._window is not None:
-            blocked = await self._on_demand_enter(ActionType.OBSERVE_PAGE)
-            if blocked is not None:
-                return failed(blocked.error_code or ErrorCode.TIMEOUT, blocked.error_message or "")
-        elif not await self._await_gate(SWITCH_WAIT_S):
-            return failed(ErrorCode.TIMEOUT, "로그인 창을 준비 중입니다; 잠시 뒤 다시 호출하세요.")
-        self._inflight += 1  # 관문 검사와 등록 사이에 await 없음 — 창 전환은 이 호출이 끝나길 기다린다
         try:
+            if self._window is not None:
+                blocked = await self._find_until(self._on_demand_enter(ActionType.OBSERVE_PAGE), end)
+                if blocked is not None:
+                    return failed(blocked.error_code or ErrorCode.TIMEOUT, blocked.error_message or "")
+                if not self._gate.is_set():
+                    return self._find_refused("human_control")
+            elif not await self._await_gate(min(SWITCH_WAIT_S, max(0.0, end - time.monotonic()))):
+                return failed(ErrorCode.TIMEOUT, "로그인 창을 준비 중입니다; 잠시 뒤 다시 호출하세요.")
+            self._inflight += 1  # 관문 검사와 등록 사이에 await 없음 — 창 전환은 이 호출이 끝나길 기다린다
+            try:
+                await self._find_until(self._find_open(), end)
+                why = self._find_state()
+                if why:
+                    return self._find_refused(why)
+                async with asyncio.timeout(max(0.0, end - time.monotonic())):
+                    async with self._dispatch_serial():
+                        return await self._find_serial(query, started, end)
+            finally:
+                self._inflight -= 1
+        except asyncio.TimeoutError:
+            return {"success": True, "data": {"found": False, "reason": "timeout", "model": MODEL,
+                                              "latency_ms": round((time.monotonic() - started) * 1000)}}
+
+    async def _find_open(self) -> None:
+        """브라우저·작업 공간 준비와 인계 조회. 부른 쪽이 시간 초과로 떠나도 끝까지 하므로 창 전환이 기다리게 스스로 등록한다."""
+        self._inflight += 1
+        try:
+            await self._retry_settled()
             if not self._started:
                 await self.start()
             await self._ensure_workspace()
             if self.hub.opened:
                 await self._poll_handoff()
-            why = self._find_state()
-            if why:
-                return self._find_refused(why)
-            async with self._dispatch_serial():
-                return await self._find_serial(query)
         finally:
             self._inflight -= 1
 
-    async def _find_serial(self, query: str) -> Dict[str, Any]:
+    async def _find_until(self, work: Awaitable[Any], end: float, limit: Optional[float] = None) -> Any:
+        """work 를 end(와 limit 초)까지만 기다린다. 넘기면 TimeoutError 이고 work 는 뒤에서 마저 끝난다 — 창 전환·탭 만들기·감시
+        해제를 중간에 끊지 않는다. 부른 호출이 취소되면 함께 취소한다."""
+        task = asyncio.ensure_future(work)
+        left = max(0.0, end - time.monotonic())
+        try:
+            await asyncio.wait({task}, timeout=left if limit is None else min(left, limit))
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+        if task.done():
+            return task.result()
+        late = self.__dict__.setdefault("_find_late", set())  # 끝날 때까지 참조를 쥔다
+        late.add(task)
+
+        def finished(done: Any) -> None:
+            late.discard(done)
+            if not done.cancelled():
+                done.exception()  # 기다리는 쪽이 없다 — 회수되지 않은 예외 경고를 남기지 않는다
+
+        task.add_done_callback(finished)
+        raise asyncio.TimeoutError
+
+    async def _find_serial(self, query: str, started: float, end: float) -> Dict[str, Any]:
         """작업 공간 직렬화 구간 안의 찾기 한 번."""
         from interface.server_workspace import current_workspace
-        from vision.locate import MODEL, TOTAL_TIMEOUT_S, SendRefused
+        from vision.locate import MODEL, SendRefused
 
-        started = time.monotonic()
         workspace = current_workspace()
         page = self._dispatcher._top_page()
         watch = ScreenWatch(self._dispatcher, page, True)
         run: Dict[str, Any] = {"page": page, "watch": watch, "workspace": workspace, "epoch": self._engine.epoch,
-                               "gen": self._pixel_gen, "why": "timeout"}
+                               "gen": self._pixel_gen, "why": "timeout", "query": query}
         try:
             try:
-                await asyncio.wait_for(self._find_ask(run, query), TOTAL_TIMEOUT_S)
+                await asyncio.wait_for(self._find_ask(run, query),
+                                       max(0.0, end - _ISSUE_RESERVE_S - time.monotonic()))
             except asyncio.TimeoutError:
                 pass  # 1차 답이 없으면 timeout, 있으면 미확인 좌표
             if run.get("point") is None:
@@ -166,7 +212,7 @@ class FindMixin:
             return self._find_refused("unreadable")
         finally:
             try:
-                await asyncio.wait_for(watch.end(), _END_TIMEOUT_S)
+                await self._find_until(watch.end(), end, _END_TIMEOUT_S)
             except Exception:  # noqa: BLE001 — 문서가 이미 바뀜·닫힘: 감시도 함께 사라졌다
                 pass
 
@@ -175,9 +221,7 @@ class FindMixin:
         from vision.locate import PixelLocator, SendRefused
 
         page = run["page"]
-        reading = await run["watch"].arm()
-        run["frames"] = reading.frames
-        await self._find_judge(run, reading)
+        await self._find_check(run, run["watch"].arm)
         self._captures_inflight += 1  # 확인 코드 표시는 이 캡처가 끝나길 기다린다(위 판정과 등록 사이에 await 없음)
         try:
             image = await capture_viewport(self._dispatcher, page)
@@ -185,8 +229,8 @@ class FindMixin:
             self._captures_inflight -= 1
         run["view"] = view_of(image)
 
-        async def check() -> None:
-            await self._find_judge(run, await run["watch"].check())
+        async def check() -> Callable[[], None]:
+            return await self._find_check(run, run["watch"].check)
 
         async with PixelLocator(self.require_vision_key(), self._vision_budget(), run["workspace"]) as model:
             answer = await model.locate(image.png, image.width, image.height, query, check)
@@ -246,12 +290,21 @@ class FindMixin:
             return "page_changed"
         return ""
 
-    async def _find_judge(self, run: Dict[str, Any], reading: PageReading) -> None:
-        """이 판독과 지금 상태로 그림을 보내도 되는가. 아니면 SendRefused(고정 사유)."""
+    async def _find_check(self, run: Dict[str, Any], read: Callable[[], Awaitable[PageReading]]) -> Callable[[], None]:
+        """지금 화면과 상태로 그림을 보내도 되는가. 아니면 SendRefused(고정 사유).
+
+        기다림이 필요한 조회(인계·직접 조작 목록)를 먼저 끝낸 뒤 감시 누적분을 읽는다 — 그 대기 동안 바뀐 화면도 판독에 남는다.
+        판독 뒤에는 이벤트 루프에 양보하는 await 가 없다. 돌려주는 함수는 본문을 쓰기 직전에 다시 부르는 동기 확인이다."""
         from security.manual_sites import manual_site_hit
         from vision.locate import SendRefused
 
         page = run["page"]
+        if self.hub.opened:
+            await self._poll_handoff()
+        # 좌표 클릭과 같은 범위(모든 프레임·부모·연 탭)로 본다. 인계 안내는 띄우지 않는다.
+        manual = await manual_site_hit(self._dispatcher.ctx, ActionType.CLICK, {"x": 0, "y": 0}, self._manual_list())
+        reading = await read()
+        run.setdefault("frames", reading.frames)
         # 민감 신호를 먼저 본다 — 페이지가 함께 바뀌었어도 사유가 분명하게.
         if reading.protected:
             raise SendRefused("sensitive_field")
@@ -264,17 +317,32 @@ class FindMixin:
         if str(page.url).split(":", 1)[0] in ("chrome-error", "chrome", "chrome-extension", "devtools"):
             raise SendRefused("unreadable")
         status = self._page_status.judge_status_for(page) if self._page_status is not None else None
-        blocked = await blocked_screen(page, reading, status)
+        blocked = await blocked_screen(page, reading, status)  # 받아 둔 판독만 본다 — 양보 없음
         if blocked is not False:
             raise SendRefused("unreadable" if blocked is None else "blocked_screen")
-        # 좌표 클릭과 같은 범위(모든 프레임·부모·연 탭)로 본다. 인계 안내는 띄우지 않는다.
-        if await manual_site_hit(self._dispatcher.ctx, ActionType.CLICK, {"x": 0, "y": 0}, self._manual_list()) is not None:
+        if manual is not None:
             raise SendRefused("manual_site")
-        if self.hub.opened:
-            await self._poll_handoff()
-        why = self._find_state(run)
-        if why:
-            raise SendRefused(why)
+
+        def recheck() -> None:
+            why = self._find_state_now(run)
+            if why:
+                raise SendRefused(why)
+
+        recheck()
+        return recheck
+
+    def _find_state_now(self, run: Dict[str, Any]) -> str:
+        """보내기 바로 앞의 동기 확인: 그사이 등록된 비밀(읽은 화면 글자·설명)·직접 조작 목록·서버 상태."""
+        from security.manual_sites import manual_hit_sync
+        from security.secret_registry import mask_registered
+
+        if run["watch"].has_secret([]):
+            return "secret_on_screen"
+        if mask_registered(run["query"]) != run["query"]:
+            return "secret_in_query"
+        if manual_hit_sync(self._manual_list(), run["page"]) is not None:
+            return "manual_site"
+        return self._find_state(run)
 
     # ------------------------------------------------------------------ 찾은 좌표의 클릭
 
@@ -305,6 +373,8 @@ class FindMixin:
                 why = "문서가 바뀜"
             elif point.locked:
                 why = "같은 자리가 다른 화면이나 다른 설명으로 다시 나온 좌표"
+            elif self._outside_window(*key):
+                why = "창이 작아져 좌표가 화면 밖"
         if why:
             refused = self._error_result(action, ErrorCode.TOCTOU_MISMATCH,
                                          f"찾은 좌표를 쓸 수 없어 누르지 않았습니다({why}). 다시 관찰한 뒤 필요하면 다시 찾으세요.")
@@ -312,6 +382,22 @@ class FindMixin:
             return refused
         CLICKING.set(point)
         return None
+
+    def _outside_window(self, x: int, y: int) -> bool:
+        size = getattr(self._dispatcher._top_page(), "viewport_size", None) or {}
+        return bool(size) and (x >= size["width"] or y >= size["height"])
+
+    def _found_point_retry(self, action: ActionType, approval_id: str) -> Optional[ActionResult]:
+        """승인 증표가 붙은 호출을 승인 없이 열어 주기 전: 증표를 받은 그 찾기의 좌표인가. 증표도 지금 좌표도 찾기와 무관하면 None."""
+        point, held = CLICKING.get(), self.hub.approvals.get(approval_id)
+        bound = (held.components.get("gate_basis") or {}).get("found_point") if held is not None else None
+        if bound == (None if point is None else point.find_id):
+            return None
+        refused = self._error_result(
+            action, ErrorCode.TOCTOU_MISMATCH,
+            "이 승인 증표는 지금 좌표를 찾은 기록의 것이 아니라 누르지 않았습니다. 다시 관찰한 뒤, 지금 대상을 누르려면 증표 없이 호출하세요.")
+        refused.reobserve_required = True
+        return refused
 
     def _found_point_leave(self) -> None:
         CLICKING.set(None)

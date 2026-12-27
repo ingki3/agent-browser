@@ -325,7 +325,7 @@ async def test_capture_is_taken_once_and_masked(find, site, monkeypatch):  # noq
 
 
 @pytest.mark.parametrize("text, want", [
-    ('{"x":3,"y":4}', (3, 4)), ('```json\n{"x":3,"y":4}\n```', (3, 4)), ('{"x":null,"y":null}', "absent"),
+    ('{"x":3,"y":4}', (3, 4)), ('```json\n{"x":3,"y":4}\n```', "bad_answer"), ('{"x":null,"y":null}', "absent"),
     ('{"x":3,"y":null}', "bad_answer"), ('{"x":true,"y":1}', "bad_answer"), ('{"x":3.0,"y":4}', "bad_answer"),
     ('{"x":"3","y":4}', "bad_answer"), ('{"x":3,"x":5,"y":4}', "bad_answer"), ('{"x":3,"y":4,"z":1}', "bad_answer"),
     ('답: {"x":3,"y":4}', "bad_answer"), ('{"x":3,"y":4} {"x":3,"y":4}', "bad_answer"), ('[3,4]', "bad_answer"),
@@ -340,6 +340,7 @@ def test_strict_point(text, want):
 @pytest.mark.parametrize("text, want", [
     ('{"match":true}', True), ('{"match":false}', False), ('{"match":1}', False), ('{"match":"true"}', False),
     ('{"match":true,"why":"x"}', False), ("true", False), ("", False),
+    ('```json\n{"match":true}\n```', False),
 ])
 def test_strict_match(text, want):
     assert locate.parse_match(text) is want
