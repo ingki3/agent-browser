@@ -5,7 +5,8 @@
 
 그림이 나가는 길은 여기 하나다. 보내기 직전마다(1차·2차 확인 각각) `_find_check` 를 통과해야 하고, 하나라도 걸리거나 확인하지
 못하면 보내지 않는다. 기다림이 필요한 확인을 먼저 끝내고 화면·서버 상태는 맨 뒤에 본다. 도구 호출 전체(준비·차례 기다림·발행 포함)는
-`TOTAL_TIMEOUT_S` 안에 끝난다. 응답에는 고정 문구만 싣는다 — 모델이 쓴 글자·설명 원문·예외 본문은 어디에도 남기지 않는다.
+`TOTAL_TIMEOUT_S` 안에 끝난다. 장부에는 실제로 돌려주는 좌표만 적는다 — 정리가 끝난 뒤, 마지막 기다림 다음에.
+응답에는 고정 문구만 싣는다 — 모델이 쓴 글자·설명 원문·예외 본문은 어디에도 남기지 않는다.
 """
 
 from __future__ import annotations
@@ -160,18 +161,10 @@ class FindMixin:
         finally:
             self._inflight -= 1
 
-    async def _find_until(self, work: Awaitable[Any], end: float, limit: Optional[float] = None) -> Any:
+    async def _find_until(self, work: Awaitable[Any], end: float, limit: Optional[float] = None, keep: bool = False) -> Any:
         """work 를 end(와 limit 초)까지만 기다린다. 넘기면 TimeoutError 이고 work 는 뒤에서 마저 끝난다 — 창 전환·탭 만들기·감시
-        해제를 중간에 끊지 않는다. 부른 호출이 취소되면 함께 취소한다."""
+        해제를 중간에 끊지 않는다. 부른 호출이 취소되면 함께 취소한다(keep 이면 취소하지 않고 마저 끝낸다)."""
         task = asyncio.ensure_future(work)
-        left = max(0.0, end - time.monotonic())
-        try:
-            await asyncio.wait({task}, timeout=left if limit is None else min(left, limit))
-        except asyncio.CancelledError:
-            task.cancel()
-            raise
-        if task.done():
-            return task.result()
         late = self.__dict__.setdefault("_find_late", set())  # 끝날 때까지 참조를 쥔다
         late.add(task)
 
@@ -181,6 +174,15 @@ class FindMixin:
                 done.exception()  # 기다리는 쪽이 없다 — 회수되지 않은 예외 경고를 남기지 않는다
 
         task.add_done_callback(finished)
+        left = max(0.0, end - time.monotonic())
+        try:
+            await asyncio.wait({task}, timeout=left if limit is None else min(left, limit))
+        except asyncio.CancelledError:
+            if not keep:
+                task.cancel()
+            raise
+        if task.done():
+            return task.result()
         raise asyncio.TimeoutError
 
     async def _find_serial(self, query: str, started: float, end: float) -> Dict[str, Any]:
@@ -199,10 +201,13 @@ class FindMixin:
                                        max(0.0, end - _ISSUE_RESERVE_S - time.monotonic()))
             except asyncio.TimeoutError:
                 pass  # 1차 답이 없으면 timeout, 있으면 미확인 좌표
-            if run.get("point") is None:
-                return {"success": True, "data": {"found": False, "reason": run["why"], "model": MODEL,
-                                                  "latency_ms": round((time.monotonic() - started) * 1000)}}
-            return await self._find_issue(run, query, MODEL, started)
+            finally:
+                await self._find_unwatch(watch, end)  # 발행보다 먼저 — 여기서 끊기면 장부는 그대로다
+            issued = None if run.get("point") is None else await self._find_issue(run, query, MODEL, started, end)
+            if issued is not None:
+                return issued
+            return {"success": True, "data": {"found": False, "reason": run["why"], "model": MODEL,
+                                              "latency_ms": round((time.monotonic() - started) * 1000)}}
         except SendRefused as exc:
             return self._find_refused(exc.why)
         except CaptureRefused:
@@ -210,11 +215,13 @@ class FindMixin:
         except Exception as exc:  # noqa: BLE001 — 확인·캡처 실패: 문구에 페이지 글자가 있을 수 있어 종류만 남긴다
             logger.debug("화면 찾기 실패 (%s)", type(exc).__name__)
             return self._find_refused("unreadable")
-        finally:
-            try:
-                await self._find_until(watch.end(), end, _END_TIMEOUT_S)
-            except Exception:  # noqa: BLE001 — 문서가 이미 바뀜·닫힘: 감시도 함께 사라졌다
-                pass
+
+    async def _find_unwatch(self, watch: ScreenWatch, end: float) -> None:
+        """감시 해제. 잠깐만 기다리고, 시간 초과·취소로 떠나도 해제는 뒤에서 마저 끝난다(늦게 닿아도 자기 세대의 감시만 끈다)."""
+        try:
+            await self._find_until(watch.end(), end, _END_TIMEOUT_S, keep=True)
+        except Exception:  # noqa: BLE001 — 문서가 이미 바뀜·닫힘: 감시도 함께 사라졌다
+            pass
 
     async def _find_ask(self, run: Dict[str, Any], query: str) -> None:
         """감시 → 확인 → 캡처 → (확인) 1차 → 조각 → (확인) 2차. 결과는 run 에 적는다(시간 초과로 끊겨도 남게)."""
@@ -246,12 +253,17 @@ class FindMixin:
                 if exc.why != "budget":
                     raise  # 그사이 보내면 안 되는 화면이 됐다 — 좌표도 버린다
 
-    async def _find_issue(self, run: Dict[str, Any], query: str, model: str, started: float) -> Dict[str, Any]:
-        """좌표를 장부에 적고 돌려준다. 그사이 문서·상태가 바뀌었으면 버린다."""
+    async def _find_issue(self, run: Dict[str, Any], query: str, model: str, started: float,
+                          end: float) -> Optional[Dict[str, Any]]:
+        """좌표를 장부에 적고 돌려준다. 그사이 문서·상태가 바뀌었으면 버린다. 시간이 다 됐으면 적지 않고 None.
+
+        문서를 읽은 뒤로는 도구 호출이 끝날 때까지 이벤트 루프에 양보하는 await 가 없다 — 적은 좌표는 반드시 돌려준다."""
         from security import ActionContext
         from security.hitl import assess_risk
 
         loader = await top_loader(self._dispatcher, run["page"])
+        if time.monotonic() >= end:
+            return None
         why = self._find_state(run)
         if why or not loader or all(loader != used for _, used in run["frames"]):
             return self._find_refused(why or "page_changed")
