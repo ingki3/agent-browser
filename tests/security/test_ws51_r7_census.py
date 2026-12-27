@@ -89,6 +89,8 @@ TABLES = {
     ("security/robots_signal.py", "_USER_REQUEST_NOTES"): (FREE, "WS-54 data.robots.user_request 고정 문장"
                                                                  "(키는 scope 어휘)"),
     ("vision/grounder.py", "GROUND_REASONING"): (NOT_OUT, "VLM 요청 설정"),
+    ("vision/locate.py", "_INTEGER"): (NOT_OUT, "WS-109 OpenRouter 요청 본문(response_format 스키마)"),
+    ("vision/locate.py", "MATCH_FORMAT"): (NOT_OUT, "WS-109 OpenRouter 요청 본문(response_format 스키마)"),
 }
 
 #: 키 → (분류, 근거). (키, 파일) 은 같은 키의 파일별 예외.
