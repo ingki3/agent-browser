@@ -1844,6 +1844,9 @@ def release_call_owner(owner: Optional[Dict[str, Any]]) -> None:
         except Exception:  # noqa: BLE001 — 닫힌 페이지: 무해
             pass
     owner.pop("watch", None)
+    receipt = owner.pop("receipt", None)  # WS-110 A
+    if receipt is not None:
+        receipt.close()
 #: WS-78 R1(#200): 미지원 키 오류 문구 상한 — 키 원문(에이전트 유래)을 가린 뒤 고정 길이로 자른다(WS-75 순서).
 KEY_ERROR_MAX_CHARS = 600
 _KEY_ERROR_TEXT_CHARS = 300
@@ -7555,6 +7558,7 @@ class ActionDispatcher:
         read_deadline = loop.time() + timeout_ms / 1000 + _NAV_READ_GRACE_S if timeout_ms else None
         failed_navs = self._watch_failed_navigations(page)
         commits = self._watch_document_commits(page)  # goto 전 — 이동 전체의 문서 커밋을 센다
+        receipt = self._nav_receipt(page) if requested != "commit" else None  # WS-110 A: 이 goto 의 문서 응답 기록
         try:
             try:
                 await page.goto(
@@ -7562,6 +7566,12 @@ class ActionDispatcher:
                     wait_until="commit" if requested == "commit" else "domcontentloaded",
                     timeout=timeout_ms,
                 )
+            except PlaywrightTimeoutError as exc:
+                if receipt is not None:
+                    receipt.freeze()
+                    _owner_put("receipt", receipt)  # 서버의 최종 동기 판정까지 살려 둔다 — 해제는 호출의 finally
+                    receipt = None
+                return self._navigate_failure(action, exc)
             except Exception as exc:  # noqa: BLE001
                 return self._navigate_failure(action, exc)
             self.ctx.engine.bump_epoch("navigate")  # 1단계 직후 — 부분 성공에서도 반드시 오른다(N2)
@@ -7631,6 +7641,20 @@ class ActionDispatcher:
         finally:
             self._unwatch_document_commits(commits)
             self._unwatch_failed_navigations(page, failed_navs)
+            if receipt is not None:
+                receipt.close()
+
+    def _nav_receipt(self, page: Any) -> Any:
+        """WS-110 A (#311): 서버 호출 안이면 이 goto 의 응답 기록을 건다(앞 시도의 기록은 버린다). 밖이면 None."""
+        owner = CALL_OWNER.get()
+        if owner is None:
+            return None
+        from actions.nav_receipt import NavReceipt
+
+        stale = owner.pop("receipt", None)
+        if stale is not None:
+            stale.close()
+        return NavReceipt(page)
 
     async def _bounded_ready_state(self, page: Any, deadline: Optional[float], loop: Any) -> Optional[str]:
         """주 프레임 readyState 를 navigate 예산(deadline, loop 시각) 안에서 읽는다 — 넘기거나 못 읽으면 None (WS-69 R2)."""

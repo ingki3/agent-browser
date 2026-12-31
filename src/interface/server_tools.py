@@ -1204,6 +1204,25 @@ class ToolsMixin:
         elif via is not None:
             self._attach_via_outcome(via, result)
 
+    def _received_document_hint(self, action: ActionType, result: ActionResult, owner: Dict[str, Any]) -> None:
+        """WS-110 A (#311): 1단계 시간 초과인데 이 이동의 문서 응답은 받았고 아직 그 문서면 안내 문구만 바꾼다(동기).
+
+        기본 안내 그대로일 때만 — 차단·인계·egress·다른 원인의 안내가 있거나 차단 확인이 끝나지 않았으면 건드리지 않는다.
+        """
+        receipt = owner.get("receipt")
+        if receipt is None or action is not ActionType.NAVIGATE or result.success:
+            return
+        from actions.nav_failure import DOCUMENT_RECEIVED_HINT, NAV_FAILURE_HINTS
+
+        data = result.data
+        if (result.error_code is not ErrorCode.NAVIGATE_TIMEOUT or data.get("nav_failure") != {"kind": "timeout"}
+                or data.get("hint") != NAV_FAILURE_HINTS["timeout"] or data.get("challenge") is not None
+                or any(key in data for key in ("egress", "document", "handoff", "page_not_found"))
+                or self._call_state().get("challenge_unchecked") or self._call_top_page() is not receipt.page):
+            return
+        if receipt.holds():
+            data["hint"] = DOCUMENT_RECEIVED_HINT
+
     def _public_final(self, action: Optional[ActionType], result: ActionResult, owner: Dict[str, Any]) -> ActionResult:
         """WS-98 (#257·#259): public return 직전 **동기** 최종 판정(이 뒤로 await 없음) + 미룬 레시피 기록 확정.
 
@@ -1233,6 +1252,7 @@ class ToolsMixin:
                     checked = self._attach_nav_failure(action, {"url": nav[0]}, checked)
                     self._reattach_outcome(owner, checked)
                 result = checked
+        self._received_document_hint(action, result, owner)
         post = owner.pop("recipe_post", None)
         if post is not None:
             recipes, slot, keys_at_post = post
