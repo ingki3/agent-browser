@@ -22,6 +22,8 @@ class Reply:
     hold: float = 0.0
     #: 헤더만 보내고 본문은 보내지 않은 채 연결을 붙잡는다.
     head_only: bool = False
+    #: head_only 연결을 붙잡는 시간(초).
+    tail: float = 30.0
 
 
 class Site:
@@ -60,7 +62,7 @@ def serve(pages: Dict[str, Reply]) -> Iterator[Site]:
                     self.send_header(name, value)
                 self.end_headers()
                 if page.head_only:
-                    release.wait(30)
+                    release.wait(page.tail)
                     return
                 self.wfile.write(body)
             except OSError:
