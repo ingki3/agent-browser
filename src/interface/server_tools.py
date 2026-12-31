@@ -873,6 +873,20 @@ class ToolsMixin:
             data=data,
         )
 
+    #: WS-110 D (#279): 계약에 없는 wait_for(condition="text") 의 고정 안내 — 입력값을 되돌려 싣지 않는다.
+    _TEXT_CONDITION_MESSAGE = ('입력 검증 실패: condition="selector", selector="text=…"를 쓰세요. '
+                               "사라짐 대기는 지원하지 않습니다.")
+
+    @staticmethod
+    def _text_condition_only(exc: Exception) -> bool:
+        """wait_for 검증 오류가 condition="text" 하나뿐인가 — 다른 값·복합 오류는 기존 문구 그대로."""
+        from pydantic import ValidationError
+
+        if not isinstance(exc, ValidationError) or exc.error_count() != 1:
+            return False
+        error = exc.errors()[0]
+        return error["type"] == "literal_error" and error["loc"] == ("condition",) and error["input"] == "text"
+
     def _validated_params(self, action: ActionType, params: Dict[str, Any]) -> Any:
         """계약 입력 검증 + 디스패처 키 정규화. 반환: 검증된 params(dict) 또는 실패 ActionResult."""
         # 입력 검증: 계약 모델로 파싱해 잘못된 인자를 조기 차단한다.
@@ -895,6 +909,8 @@ class ToolsMixin:
                 validated = model(**params)
                 params = validated.model_dump(exclude_none=True)
             except Exception as exc:  # noqa: BLE001 - Pydantic ValidationError 등
+                if action is ActionType.WAIT_FOR and self._text_condition_only(exc):
+                    return self._error_result(action, ErrorCode.FEATURE_NOT_IMPLEMENTED, self._TEXT_CONDITION_MESSAGE)
                 return self._error_result(
                     action,
                     ErrorCode.ELEMENT_NOT_FOUND
