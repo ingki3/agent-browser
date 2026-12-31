@@ -768,7 +768,9 @@ class ToolsMixin:
                 refused = self._control_refusal(action, params)
                 if refused is not None:
                     return refused
-            self._observation_state()
+            seen = self._observation_state()
+            if action is ActionType.EXTRACT and seen is not None:
+                self._call_state()["extract_seen"] = (seen, seen.moves)  # WS-110 F: 실행 전 문서(왕복 없음)
             # WS-105: 이 작업 공간의 dispatch 순번(관찰 뒤 다른 호출이 있었는지)과 공개 id 검사 — 검증·별칭 정규화 뒤, manual·
             # HITL 앞(같은 해석 뷰). 최외곽 외부 호출만 검사한다(batch·재생·치유는 내부 문맥).
             self._public_tick(action)

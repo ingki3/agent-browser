@@ -138,7 +138,7 @@ browser_navigate          URL 이동
 
 `observe_page`가 반환하는 `element_id`와 `epoch`을 액션에 그대로 넘깁니다.
 
-페이지를 열거나 이동·새로고침·탭 전환한 뒤에는 먼저 `browser_observe_page`를 부르십시오. 관찰 없이 쓴 selector가 요소를 못 찾거나 모호해서 실패하면 `data.hint`로 관찰을 안내합니다. 성공한 `extract`도 텍스트 항목의 절반 이상이 공백이거나 전체 공백 제외 글자가 8자 미만이면 안내합니다. 정상 결과에는 붙이지 않고 같은 페이지에서는 한 번만 보냅니다. 이동하면 다시 한 번 보낼 수 있습니다.
+페이지를 열거나 이동·새로고침·탭 전환한 뒤에는 먼저 `browser_observe_page`를 부르십시오. 관찰 없이 쓴 selector가 요소를 못 찾거나 모호해서 실패하면 `data.hint`로 관찰을 안내합니다. 성공한 `extract`도 텍스트 항목의 절반 이상이 공백이거나 전체 공백 제외 글자가 8자 미만이면 안내합니다. 정상 결과에는 붙이지 않고 같은 페이지에서는 한 번만 보냅니다. 이동하면 다시 한 번 보낼 수 있습니다. 정상으로 열린 주 문서(HTTP 2xx, 글자가 있고 차단·캡차 화면이 아님)에 없는 영역을 `extract` 하면 같은 자리의 문구만 추출용으로 바뀝니다(WS-110 #337): 본문 전체는 `selector="body"`, 특정 영역은 관찰로 확인한 뒤 **CSS 선택자**입니다(`extract` 는 `element_id` 를 받지 않음). 못 찾았을 때 본문을 대신 돌려주지는 않습니다.
 
 상품·가격이 화면의 상호작용 요소에 없더라도 관찰 결과의 `data.page_data`에 **페이지 JSON-LD 요약**이 있을 수 있습니다. Product·Offer/AggregateOffer·Flight·Event·Article/NewsArticle·BreadcrumbList를 배열·`@graph`·중첩에서 찾고, 이름·sku·brand·offers(가격·통화·재고 상태, AggregateOffer의 가격 범위)·평점 요약을 싣습니다. BreadcrumbList는 이름만 제공합니다. 항목은 최대 5개, 압축 JSON은 1,200자 이하이고 문자열은 제어문자를 제거해 이름·brand 128자, sku·가격 등 64자, URL 256자로 제한합니다. offer의 `url`은 같은 출처(scheme·host·port)의 HTTP(S) 주소만 남깁니다. 없거나 깨진 JSON-LD는 해당 필드를 생략합니다. 이는 사이트가 제공한 값이므로 현재 결제 가격을 보증하지 않으며, 다른 웹 텍스트처럼 `data.injection_suspected` 검사 대상입니다. `extract` 인자는 그대로입니다.
 

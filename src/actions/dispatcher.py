@@ -8783,6 +8783,7 @@ class ActionDispatcher:
                 raise  # 진짜 JS 오류는 기존 포괄 처리(WS-69 B4 — SyntaxError 일반 매칭 금지)
             return self._selector_syntax_result(ActionType.EXTRACT, ErrorCode.ELEMENT_NOT_FOUND, selector)
         if not payload:
+            _owner_put("extract_zero", True)  # WS-110 F: 문법은 맞고 0건 — 서버가 안내를 고를 때만 쓴다(응답 키 아님)
             return self._result(
                 success=False,
                 action=ActionType.EXTRACT,

@@ -102,6 +102,8 @@ class _PageObservation:
     url: str
     observed: bool = False
     hinted: bool = False
+    #: WS-110 F: 이 기록 동안의 이동 이벤트 수 — 추출과 확인 사이에 문서가 바뀌었는지 왕복 없이 안다.
+    moves: int = 0
 
 
 class SignalsMixin:
@@ -129,6 +131,7 @@ class SignalsMixin:
                 if current is not None and (frame.parent_frame is None
                                             or current.context_id == id(frame)):
                     current.observed = current.hinted = False
+                    current.moves += 1
                     current.url = frame.url
 
             top.on("framenavigated", moved)
@@ -183,8 +186,59 @@ class SignalsMixin:
         if (params.get("selector") or params.get("frame_selector")) and (
                 selector_failed or sparse) and not state.observed and not state.hinted:
             if "hint" not in result.data:
-                result.data["hint"] = UNOBSERVED_HINT
+                zero = action is ActionType.EXTRACT and await self._zero_match_proven(params, state)
+                result.data["hint"] = self._ZERO_MATCH_HINT if zero else UNOBSERVED_HINT
                 state.hinted = True
+
+    #: WS-110 F (#337): 주 문서에서 0건인 추출의 고정 안내 — 추출은 CSS 만 받으므로 element_id 를 권하지 않는다.
+    _ZERO_MATCH_HINT = ("본문 전체는 body, 특정 영역은 browser_observe_page로 확인한 뒤 CSS 선택자를 쓰세요"
+                        "(element_id 아님).")
+    #: 위 안내가 맞는지 보는 격리 world 확인의 상한(초) — 넘으면 기존 안내.
+    _ZERO_MATCH_CHECK_S = 0.25
+    #: 0건 재확인·읽을 본문·문서 종류. 열린 shadow 안 글자는 body 추출에 나오지 않으므로 그런 문서는 뺀다.
+    _ZERO_MATCH_FACTS_JS = r"""(sel => { const b = document.body; return document.querySelector(sel) === null
+  && document.readyState !== 'loading' && /^(text\/html|application\/xhtml\+xml)$/.test(document.contentType)
+  && !!b && b.innerText.trim() !== '' && !Array.from(document.querySelectorAll('*')).some(e => e.shadowRoot); })"""
+
+    async def _zero_match_proven(self, params: Dict[str, Any], state: _PageObservation) -> bool:
+        """추출 0건이 '정상으로 열린 주 문서에 그 영역이 없음'으로 확인되는가 (WS-110 F).
+
+        실제 0건 실패에서만 격리 world 를 한 번 읽는다. 프레임 안·상태 미상/비정상·차단·빈 문서·읽는 중·문서 교체·판독
+        실패는 모두 False — 부르는 쪽이 기존 안내를 그대로 쓴다.
+        """
+        import asyncio
+        import json
+
+        from actions.dispatcher import CALL_OWNER
+        from browser.challenge import detect_challenge_strict
+
+        before = self._call_state().get("extract_seen")
+        ctx = getattr(self._dispatcher, "ctx", None)
+        page = getattr(ctx, "page", None)
+        reader = getattr(self._dispatcher, "isolated_top_evaluate", None)
+        if (not (CALL_OWNER.get() or {}).get("extract_zero") or before is None or before[0] is not state
+                or before[1] != state.moves or getattr(ctx, "root_page", None) is not None
+                or self._page_status is None or reader is None):
+            return False
+        status = self._page_status.judge_status_for(page)
+        if status is None or not 200 <= status < 300:
+            return False
+        facts: Dict[str, bool] = {}
+
+        async def isolated(probe: str) -> Any:
+            check = f"{self._ZERO_MATCH_FACTS_JS}({json.dumps(params['selector'])})"
+            seen = await reader(f"[{probe}, {check}]")
+            facts["ok"] = seen[1] is True
+            return seen[0]
+
+        try:
+            found = await asyncio.wait_for(detect_challenge_strict(page, last_status=status, isolated=isolated),
+                                           self._ZERO_MATCH_CHECK_S)
+        except Exception:  # noqa: BLE001 — 시간 초과·판독 실패: 기존 안내
+            return False
+        # 마지막 await 뒤 동기 확인 — 읽는 동안 문서가 바뀌었으면 옛 문서의 안내를 붙이지 않는다.
+        return (found is not None and not found.detected and facts.get("ok") is True
+                and ctx.page is page and self._observation_state() is state and state.moves == before[1])
 
     @asynccontextmanager
     async def _present_remembered_navigation(
