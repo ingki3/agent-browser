@@ -6,7 +6,7 @@ import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Dict, Iterator, List
+from typing import Dict, Iterator, List, Union
 from urllib.parse import urlsplit
 
 HTML = "text/html; charset=utf-8"
@@ -14,7 +14,7 @@ HTML = "text/html; charset=utf-8"
 
 @dataclass
 class Reply:
-    body: str = "HELLO"
+    body: Union[str, bytes] = "HELLO"
     status: int = 200
     headers: Dict[str, str] = field(default_factory=dict)
     kind: str = HTML
@@ -49,7 +49,7 @@ def serve(pages: Dict[str, Reply]) -> Iterator[Site]:
             page = site.pages.get(path, Reply("NOT FOUND", 404))
             if page.hold:
                 release.wait(page.hold)
-            body = page.body.encode()
+            body = page.body if isinstance(page.body, bytes) else page.body.encode()
             if page.kind == HTML:
                 body = b"<!doctype html><meta charset=utf-8>" + body
             try:
