@@ -325,6 +325,8 @@ async def test_commit_during_ready_state_read_stays_failure(site, monkeypatch):
     import actions.dispatcher as dispatcher_mod
 
     monkeypatch.setattr(dispatcher_mod, "_NAV_READ_GRACE_S", 3.0)  # 주입이 판독 예산에 취소되지 않게(시험 전제)
+    # WS-110 B: 이 시험은 '마지막 await' 주입이다 — 대기 끝에 겹치는 앞 판독은 끈다(그 경로는 test_ws110_late_read).
+    monkeypatch.setattr("actions.nav_late_read.LateRead.arm", lambda self, delay_s: None)
 
     def hook(d, page):
         real = d._main_ready_state

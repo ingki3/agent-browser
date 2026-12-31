@@ -178,6 +178,8 @@ async def _error_commits_during_last_await(d, page, monkeypatch):
     import actions.dispatcher as dispatcher_mod
 
     monkeypatch.setattr(dispatcher_mod, "_NAV_READ_GRACE_S", _INJECT_GRACE_S)
+    # WS-110 B: 이 시험은 '마지막 await' 주입이다 — 대기 끝에 겹치는 앞 판독은 끈다(그 경로는 test_ws110_late_read).
+    monkeypatch.setattr("actions.nav_late_read.LateRead.arm", lambda self, delay_s: None)
     real = d._main_ready_state
     seen = {"calls": 0, "value": None, "committed": False, "returned": False}
 
