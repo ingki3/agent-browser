@@ -30,6 +30,7 @@ CLICK, NAV = tool_name(ActionType.CLICK), tool_name(ActionType.NAVIGATE)
 KEY = "sk-or-v1-testkeytestkeytestkey0123456789"
 TOCTOU = ErrorCode.TOCTOU_MISMATCH.value
 
+# 리눅스 Chromium 은 페이지를 열면 (0,0) mousemove 를 스스로 한 번 보낸다 — 이동을 보는 시험은 그 좌표를 뺀다.
 CANVAS = """<canvas id=c width=400 height=300 style="display:block"></canvas><script>
 const g = c.getContext('2d'); var hits = [], downs = 0, label;
 function draw(t, x = 180, bg = '#06c') { label = t; g.fillStyle = bg; g.fillRect(0, 0, 400, 300); g.fillStyle = '#fff';
@@ -743,7 +744,7 @@ async def test_changed_screen_refuses_the_old_point(find, change):
 @requires_chromium
 async def test_already_changed_screen_moves_nothing(find, site):  # noqa: F811
     """이미 바뀐 화면이면 포인터 이동(hover)도 보내지 않는다."""
-    site["/"] = CANVAS + "<script>var moves = 0; addEventListener('mousemove', () => moves++, true)</script>"
+    site["/"] = CANVAS + "<script>var moves = 0; addEventListener('mousemove', (e) => { if (e.clientX || e.clientY) moves++; }, true)</script>"
     async with find() as w:
         await w.open()
         data = await _found(w)
@@ -765,7 +766,7 @@ async def test_change_outside_the_patch_is_fine(find):
 @requires_chromium
 @pytest.mark.parametrize("manual_list", [False, True])
 async def test_hover_that_changes_the_screen_is_refused_before_down(find, site, manual_list):  # noqa: F811
-    site["/"] = CANVAS + "<script>c.addEventListener('mousemove', () => draw('PAY'))</script>"
+    site["/"] = CANVAS + "<script>c.addEventListener('mousemove', (e) => { if (e.clientX || e.clientY) draw('PAY'); })</script>"
     async with find() as w:
         await w.open()
         if manual_list:
@@ -953,7 +954,7 @@ async def test_approval_is_bound_to_the_found_screen(find, change, tmp_path):
 
 @requires_chromium
 async def test_hover_change_after_approval_is_refused(find, site):  # noqa: F811
-    site["/"] = CANVAS + "<script>c.addEventListener('mousemove', () => draw('PAY'))</script>"
+    site["/"] = CANVAS + "<script>c.addEventListener('mousemove', (e) => { if (e.clientX || e.clientY) draw('PAY'); })</script>"
     async with _windowed(find) as w:
         data = await _found(w, "결제하기 버튼")
         approval = (await _click(w, data))["data"]["approval"]["approval_id"]
