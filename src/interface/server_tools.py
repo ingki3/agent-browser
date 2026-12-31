@@ -1099,7 +1099,10 @@ class ToolsMixin:
                 result = retried  # original pre-snapshot + final result form one recipe boundary
         if self._recipes is not None and not retry_boundary:
             # WS-38: 성공 + 사후 확인 통과만 궤적에(승인 재생·실패·치유는 끊음), 관찰에는 후보.
-            if action is ActionType.NAVIGATE and result.data.get("challenge") is not None:
+            from browser.challenge import challenge_unchecked
+
+            if action is ActionType.NAVIGATE and (result.data.get("challenge") is not None
+                                                  or challenge_unchecked(result.data)):
                 self._recipes.reset("navigation_blocked")
             elif result.data.get("tab_closed") is not None or result.data.get("tabs_changed"):
                 # WS-83: 효과가 이 탭 밖(닫힘·opener 관계 탭 이동)이라 재생 사후 확인이 볼 수 없다 — 궤적을 끊는다.

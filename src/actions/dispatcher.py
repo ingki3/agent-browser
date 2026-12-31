@@ -7556,6 +7556,10 @@ class ActionDispatcher:
         loop = asyncio.get_running_loop()
         # 추가 판독 상한(timeout_ms=0 은 Playwright 무한 대기 — 그때는 2단계 시간 초과가 없어 판독도 없다)
         read_deadline = loop.time() + timeout_ms / 1000 + _NAV_READ_GRACE_S if timeout_ms else None
+        owner = CALL_OWNER.get()
+        if owner is not None and read_deadline is not None:
+            # WS-110 C: 서버의 차단 확인도 같은 마감을 쓴다 — 한 호출 안에서 다시 이동해도 처음 것을 유지한다.
+            owner.setdefault("nav_deadline", read_deadline)
         failed_navs = self._watch_failed_navigations(page)
         commits = self._watch_document_commits(page)  # goto 전 — 이동 전체의 문서 커밋을 센다
         receipt = self._nav_receipt(page) if requested != "commit" else None  # WS-110 A: 이 goto 의 문서 응답 기록

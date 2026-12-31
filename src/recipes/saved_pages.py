@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit, urlunsplit
 
+from browser.challenge import challenge_unchecked
 from recipes import keys
 from recipes.store import (_decoded_forms, _has_url_token, _pii, _text_secret, _token_in_text, _undecodable,
                            clean_text)
@@ -425,7 +426,8 @@ def _navigation_failed(result: Any, *, navigate: bool = False) -> bool:
     304 재검증 응답은 성공), 상태 누락·정수 아님도 실패다.
     """
     data = getattr(result, "data", None) or {}
-    if not getattr(result, "success", False) or data.get("challenge") is not None or data.get("egress"):
+    if (not getattr(result, "success", False) or data.get("challenge") is not None or data.get("egress")
+            or challenge_unchecked(data)):
         return True
     if any(str(k).startswith("upstream") for k in data):
         return True
@@ -448,6 +450,7 @@ def _navigation_screen_bad(result: Any) -> bool:
     data = getattr(result, "data", None) or {}
     identity = data.get("identity")
     return (not getattr(result, "success", False) or data.get("challenge") is not None or bool(data.get("egress"))
+            or challenge_unchecked(data)
             or any(str(k).startswith("upstream") for k in data)
             or (isinstance(identity, dict) and bool(identity.get("retry_failed"))))
 

@@ -310,6 +310,7 @@ class SignalsMixin:
 
     def _attach_remembered_identity(self, remembered: Any, result: ActionResult) -> None:
         """기억된 성공으로 처음부터 일반 Chrome 이름으로 연 navigate 결과에 data.identity 를 싣는다."""
+        from browser.challenge import challenge_unchecked
         from browser.headless_retry import FAILED_NOTE, REMEMBERED_NOTE
         from security.robots_signal import _origin
 
@@ -324,7 +325,8 @@ class SignalsMixin:
                 self._headless_retry.mark_failed(remembered.origin or "")
                 identity["retry_failed"] = True
                 identity["note"] = FAILED_NOTE
-            elif isinstance(status, int) and 200 <= status < 300 and result.data.get("challenge") is None:
+            elif (isinstance(status, int) and 200 <= status < 300 and result.data.get("challenge") is None
+                  and not challenge_unchecked(result.data)):
                 remembered.succeeded = True  # ledger cookies this navigate caused (on scope exit)
             result.data["identity"] = identity
 
@@ -340,6 +342,7 @@ class SignalsMixin:
         not retried gets data.retry_skipped with a fixed reason code + note, so
         the caller does not explain it as a temporary block.
         """
+        from browser.challenge import challenge_unchecked
         from browser.headless_retry import FAILED_NOTE, SUCCESS_NOTE, skip_reason
         from security.robots_signal import _origin
 
@@ -397,7 +400,7 @@ class SignalsMixin:
         attempt = None
         retry_arguments = dict(arguments)
         retry_arguments["url"] = params["url"].split("#", 1)[0]
-        failed = False
+        failed = unchecked = False
         try:
             async with self._headless_retry.present(page, page.url, original, self._robots,
                                                     self._egress, self._egress_proxy,
@@ -409,10 +412,12 @@ class SignalsMixin:
                     failed = (not retried.success or retried.data.get("challenge") is not None
                               or not isinstance(retry_status, int) or not 200 <= retry_status < 300)
                     # Success commits state + the cookies this navigate caused when present() exits.
-                    attempt.succeeded = not failed
+                    # WS-110 C: 차단 확인을 못 마쳤으면 성공으로도 실패로도 기억하지 않는다(예약만 푼다).
+                    unchecked = not failed and challenge_unchecked(retried.data)
+                    attempt.succeeded = not failed and not unchecked
         finally:
             self._retry_recipe_boundary.reset(token)
-            if attempt is None or not attempt.document_requested:
+            if attempt is None or not attempt.document_requested or unchecked:
                 self._headless_retry.release(origin)
         if not attempt.document_requested:
             # Preserve genuine gate failures, but a same-document no-op is not a retry.
@@ -1057,6 +1062,61 @@ class SignalsMixin:
         except Exception:  # noqa: BLE001 — 의도된 fail-safe: 격리 판독 실패 = 페이지 결과만(신호는 보조 정보, B2)
             return None
 
+    def _navigate_deadline(self, result: ActionResult) -> Optional[float]:
+        """WS-110 C (#260): 이 navigate 의 절대 마감(이벤트 루프 시각, timeout_ms + 판독 유예). 다른 행동·무제한(0)이면 None."""
+        from actions.dispatcher import CALL_OWNER
+
+        deadline = (CALL_OWNER.get() or {}).get("nav_deadline")
+        return deadline if result.action is ActionType.NAVIGATE and isinstance(deadline, float) else None
+
+    async def _challenge_by(self, deadline: float, page: Any, judge_status: Optional[int]) -> tuple:
+        """마감까지만 두 판독을 기다린 (판정, 다 확인했는가). 끝난 양성은 기존 우선순위(격리 → 페이지)로 살린다.
+
+        둘 중 하나라도 못 끝났으면 음성은 '확인함'이 아니다 — 페이지 판독은 페이지가 위조할 수 있고 격리 판독은 그것을
+        뒤집는 근거라서다. 미결 판독은 돌아가기 전에(취소돼도) 회수한다.
+        """
+        import asyncio
+
+        from actions.dispatcher import _is_error_document
+        from browser import challenge as challenge_mod
+
+        loop = asyncio.get_running_loop()
+        by_page = loop.create_task(challenge_mod.detect_challenge(page, last_status=judge_status))
+        by_isolated = loop.create_task(self._isolated_challenge(page, judge_status))
+        readers = (by_page, by_isolated)
+        try:
+            await asyncio.wait(readers, timeout=max(0.0, deadline - loop.time()))
+            finished = all(t.done() for t in readers)
+            found = by_page.result() if by_page.done() else challenge_mod.NO_CHALLENGE
+            isolated = by_isolated.result() if by_isolated.done() else None
+        finally:
+            for task in readers:
+                task.cancel()
+            await asyncio.gather(*readers, return_exceptions=True)
+        if isolated is None or not isolated.detected:
+            return found, finished or found.detected
+        if not found.detected:
+            unreachable = getattr(self._dispatcher, "top_document_unreachable", None)
+            try:
+                gone = unreachable is None or await asyncio.wait_for(unreachable(), max(0.0, deadline - loop.time()))
+            except asyncio.TimeoutError:
+                gone = _is_error_document(getattr(page, "url", ""))  # 못 읽음 — 이미 아는 주소로(왕복 없음)
+            if gone:
+                return found, finished
+        return isolated, True
+
+    def _mark_unchecked(self, result: ActionResult) -> None:
+        """차단 확인을 마치지 못한 navigate — 성공이면 재관찰을 요구한다. 실패 응답은 그대로 둔다."""
+        from browser.challenge import UNCHECKED_HINT
+
+        self._call_state()["challenge_unchecked"] = True
+        if not result.success:
+            return
+        result.reobserve_required = True
+        # 부분 성공 안내('바로 읽어도 됩니다')는 이 안내와 어긋난다 — 상태는 data.load_state 에 남는다.
+        hint = "" if "load_state" in result.data else str(result.data.get("hint") or "")
+        result.data["hint"] = f"{hint} {UNCHECKED_HINT}".strip()
+
     async def _attach_challenge(self, result: ActionResult) -> None:
         """활성 탭 화면의 차단·캡차 판정을 result.data 에 병합한다 (WS-26).
 
@@ -1085,23 +1145,28 @@ class SignalsMixin:
         except Exception:  # noqa: BLE001 - 상태 조회 실패로 결과를 망가뜨리지 않는다
             logger.warning("문서 상태 조회 실패 — null 로 둔다", exc_info=True)
         challenge: Optional[Dict[str, str]] = None
+        unchecked = False
         try:
             import asyncio
 
             from browser import challenge as challenge_mod
 
+            nav_deadline = self._navigate_deadline(result)
             # WS-85 (#171, 리뷰 B1·NB2): 같은 프로브를 격리 world 에서도(페이지가 innerText·title getter 를 바꿔도 원본)
             # 평가해 격리 결과를 먼저, 없으면 페이지 결과(OR). 격리 판독 실패는 지금처럼 페이지 결과만(challenge.py·loop 불변).
             both = asyncio.gather(
                 challenge_mod.detect_challenge(page, last_status=judge_status),
-                self._isolated_challenge(page, judge_status))
+                self._isolated_challenge(page, judge_status)) if nav_deadline is None else None
             # WS-91 F3 (#253·#244): nav_settle=False Enter 뒤면 디스패처 사후 판독과 같은 마감 안에서만 — 시간 초과는 기존
             # 판정 실패와 같은 challenge=None. 마감이 없으면(다른 행동·nav_settle=True) 기존 그대로.
             deadline = getattr(self._dispatcher, "last_input_deadline", None)
             # WS-97 B/02: 늦은 효과 창이 효과 없이 끝난 click — 미결 문서를 기다리는 판정은 남은 예산(click 호출 시작부터 창 +
             # LATE_EFFECT_TAIL_MS)까지만. 넘기면 판정 실패와 같은 challenge=None + reobserve_required(결과는 이미 실패).
             late = getattr(self._dispatcher, "last_late_deadline", None)
-            if isinstance(late, float) and not isinstance(deadline, float):
+            if nav_deadline is not None:
+                found, checked = await self._challenge_by(nav_deadline, page, judge_status)
+                unchecked, isolated = not checked, None
+            elif isinstance(late, float) and not isinstance(deadline, float):
                 import time
 
                 try:
@@ -1133,11 +1198,13 @@ class SignalsMixin:
                 }
         except Exception:  # noqa: BLE001 - 판정 실패로 결과를 망가뜨리지 않는다
             logger.warning("차단 판정 실패 — challenge=None 으로 둔다", exc_info=True)
+        if unchecked:
+            self._mark_unchecked(result)
         result.data.setdefault("challenge", challenge)
         result.data.setdefault("last_http_status", last_status)
         from interface.server_schema import PAGE_NOT_FOUND_HINT, PAGE_NOT_FOUND_STATUSES
 
-        if challenge is None and judge_status in PAGE_NOT_FOUND_STATUSES and "page_not_found" not in result.data:
+        if challenge is None and not unchecked and judge_status in PAGE_NOT_FOUND_STATUSES and "page_not_found" not in result.data:
             # WS-78 T2(#139): 없는 주소를 '접근 막힘'으로 오해하지 않게 — 판정용 상태(현재 URL == 응답 URL)로만 본다
             # (410 문서에서 pushState 로 옮긴 SPA 화면에는 붙이지 않음). 403/429 등 차단 신호와 겹치지 않는다.
             result.data["page_not_found"] = {"status": judge_status, "hint": PAGE_NOT_FOUND_HINT}

@@ -54,6 +54,14 @@ class Challenge:
 
 NO_CHALLENGE = Challenge()
 
+#: WS-110 C (#260): navigate 마감 안에 차단 확인을 마치지 못한 성공의 고정 안내.
+UNCHECKED_HINT = "차단 확인 미완료 — 재관찰 전 진행 금지"
+
+
+def challenge_unchecked(data: Any) -> bool:
+    """이 응답(data)이 차단 확인을 마치지 못했는가 — challenge=None 이어도 '정상 화면'으로 기록하지 않는다."""
+    return isinstance(data, dict) and UNCHECKED_HINT in str(data.get("hint") or "")
+
 #: 보이는 요소만 센다. 값·쿠키는 읽지 않는다(텍스트·제목·요소 존재만 — 예외: Bing 검색칸 값, WS-93 R1).
 _PROBE_JS = r"""
 () => {
