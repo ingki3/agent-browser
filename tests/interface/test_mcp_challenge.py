@@ -89,7 +89,7 @@ async def test_naver_security_check_phrase_is_captcha(site):
         r = await _nav(server, site + "/naver")
     # WS-30b: 로컬(127.0.0.1) 목업이라 vendor 는 generic — 문구만으로 네이버라 단정하지 않는다.
     assert r.data["challenge"] == {
-        "kind": "captcha", "vendor": "generic", "reason": "네이버 보안 확인 화면",
+        "kind": "captcha", "vendor": "generic", "reason": "보안 확인 화면",
     }
     assert r.data["last_http_status"] == 200
 
