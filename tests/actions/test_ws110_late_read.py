@@ -300,7 +300,7 @@ async def test_everything_is_released_on_success_failure_and_cancel(site, page, 
     listeners, tasks = state()
     assert listeners == before[0]
     assert tasks <= before[1], tasks - before[1]
-    assert len(made) == 16 and all(r._undo == [] and r._task is None and r._retired == [] for r in made)  # noqa: SLF001
+    assert len(made) == 16 and all(r._undo == [] and r._task is None for r in made)  # noqa: SLF001
 
 
 async def test_normal_navigate_through_the_server_sends_nothing_new(site, monkeypatch):

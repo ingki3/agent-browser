@@ -7661,11 +7661,11 @@ class ActionDispatcher:
             return self._result(
                 success=True, action=action, retry_safe=True, data={"url": page.url, **data}
             )
-        finally:
+        finally:  # 모두 동기 — 여기에 await 를 두면 그 순간의 취소가 뒤의 해제를 건너뛴다
             self._unwatch_document_commits(commits)
             self._unwatch_failed_navigations(page, failed_navs)
             if late is not None:
-                await late.close()
+                late.close()
             if receipt is not None:
                 receipt.close()
 
