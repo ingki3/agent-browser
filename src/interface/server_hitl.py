@@ -426,6 +426,10 @@ class HitlMixin:
         """
         ok, why, reason_code = self.hub.check_approval(approval_id, components)
         if not ok:
+            changed = (await self._found_point_fresh({"fresh": True}) if reason_code in ("target_changed", "mismatch")
+                       else {"fresh": True})
+            if not changed["fresh"]:  # WS-109: 승인 근거가 어긋난 까닭이 찾은 화면이 바뀐 것 — 새 승인이 아니라 재관찰
+                return self._target_changed(action, approval_id, changed)
             return {"approval_id": approval_id, "reason": why, "reason_code": reason_code}
         # WS-56 R2 B4 → R4: 재확인~실제 입력~효과 판정은 _call_tool 이 쥔 작업 공간 직렬화 구간 안(다른 호출과 겹치지 않음).
         check = getattr(self._dispatcher, "approval_target_check", None)
@@ -439,19 +443,10 @@ class HitlMixin:
         if target.get("fresh"):
             # WS-56 R1 B1: 이름·role·css 가 같아도 증표 발급(승인 요청) 때 잡은 그 노드여야 한다.
             target = await self._pinned_check(self._approval_pins().get(approval_id), params)
+        if target.get("fresh"):
+            target = await self._found_point_fresh(target)  # WS-109: 증표를 쓰기 전에 화면도 그때 그 화면인가
         if not target.get("fresh"):
-            refused = self._error_result(
-                action,
-                ErrorCode.TOCTOU_MISMATCH,
-                "승인한 대상이 바뀌어 실행하지 않았습니다(" + str(target.get("detail") or "") + "). "
-                "다시 관찰하세요 — 같은 대상이면 이 승인으로 다시 호출할 수 있고, 다르면 새 승인이 필요합니다.",
-                data={"approval": {"approval_id": approval_id, "status": "approved",
-                                   "reason": "target_changed",
-                                   "detail": str(target.get("detail") or "")}},
-            )
-            if target.get("group_changed") is True:
-                refused.reobserve_required = True  # WS-62 NB1: 묶음(달·행)이 바뀌었다 — 재관찰해야 고를 수 있다
-            return refused
+            return self._target_changed(action, approval_id, target)
         ok, why = self.hub.consume_approval(approval_id, components)
         if not ok:  # 그사이 다른 호출이 썼다
             return {"approval_id": approval_id, "reason": why, "reason_code": "used"}
@@ -459,6 +454,22 @@ class HitlMixin:
         # 증표는 한 번 쓴다 — 잡은 노드는 이번 호출의 실행 대상으로 넘기고(디스패처가 그 노드에만) 장부에서 뺀다.
         self._approval_pin = self._approval_pins().pop(approval_id, None)
         return True
+
+    def _target_changed(self, action: ActionType, approval_id: str, target: Dict[str, Any]) -> ActionResult:
+        """승인한 대상이 승인 때와 다름 — 거부 결과(증표는 쓰지 않는다)."""
+        refused = self._error_result(
+            action,
+            ErrorCode.TOCTOU_MISMATCH,
+            "승인한 대상이 바뀌어 실행하지 않았습니다(" + str(target.get("detail") or "") + "). "
+            "다시 관찰하세요 — 같은 대상이면 이 승인으로 다시 호출할 수 있고, 다르면 새 승인이 필요합니다.",
+            data={"approval": {"approval_id": approval_id, "status": "approved",
+                               "reason": "target_changed",
+                               "detail": str(target.get("detail") or "")}},
+        )
+        if target.get("group_changed") is True or self._found_point_label():
+            # WS-62 NB1: 묶음(달·행)이 바뀌었다 — 재관찰해야 고를 수 있다. WS-109: 찾은 좌표도 화면을 다시 봐야 한다.
+            refused.reobserve_required = True
+        return refused
 
     def _approval_pins(self) -> Dict[str, Any]:
         """승인 증표 id → 발급(승인 요청) 때 잡은 대상 노드(WS-56 R1 B1). 서버 메모리, 지연 생성."""
@@ -491,6 +502,10 @@ class HitlMixin:
         gate_ctx = self._gate_context(action, target)
         decision = self._hitl.evaluate(gate_ctx)
         if decision.allowed:
+            if approval_id:
+                refused = self._found_point_retry(action, str(approval_id))  # WS-109: 증표가 다른 찾기의 것이면 저위험이어도 거부
+                if refused is not None:
+                    return refused
             if report_basis:
                 self._pending_gate_basis = dict(decision.basis)
             return None
@@ -594,6 +609,7 @@ class HitlMixin:
             unresolved_target=unresolved,
             signals=signals,
             basis_extra=basis_extra,
+            **self._found_point_risk(),
         )
 
     async def _gate_target(self, action: ActionType, params: Dict[str, Any]) -> Any:
@@ -789,7 +805,7 @@ class HitlMixin:
         반환: None = 증표로 통과, ActionResult = 대상이 승인 때와 달라 거부,
         (발급한 증표, data.approval, 거부된 증표 사유 또는 None) = 차단 결과에 싣는다.
         """
-        components = self._approval_components(action, params, dict(decision.basis))
+        components = self._approval_components(action, params, self._found_point_basis(decision.basis))
         rejected: Optional[Dict[str, Any]] = None
         if approval_id:
             passed = await self._use_approval(str(approval_id), action, params, components)
@@ -801,7 +817,7 @@ class HitlMixin:
                 return passed
             rejected = passed
         ap = self.hub.issue_approval(components, {
-            "target": element_name or selector,
+            "target": self._found_point_label() or element_name or selector,
             "reason": decision.reason,
             "domain": self._current_domain(),
         })
@@ -843,7 +859,9 @@ class HitlMixin:
             data["approval"] = approval
         approval_id_hint = ap.approval_id if ap is not None else ""
         code = decision.error_code or ErrorCode.HITL_UNATTENDED_BLOCKED
-        if code is ErrorCode.HITL_UNATTENDED_BLOCKED:
+        if self._found_point_label():
+            message += self._found_point_help(approval_id_hint)  # WS-109: 사전승인으로 열리지 않는다
+        elif code is ErrorCode.HITL_UNATTENDED_BLOCKED:
             # WS-30 항목 5: 에이전트가 "어떻게 승인하나요?"로 멈추지 않게, 사람(운영자)이
             # 할 수 있는 해결 경로만 알린다 — 다른 도구로 돌아가는 방법은 알리지 않는다.
             hint = pre_approve_hint(action, element_name)

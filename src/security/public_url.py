@@ -693,6 +693,9 @@ _YOUTUBE_REASONS = ("egress_unavailable", "egress_blocked", "redirect_refused", 
                     "timeout", "invalid_response", "quota_exceeded", "key_invalid", "rate_limited", "bad_request",
                     "upstream_error", "http_error",
                     "invalid_arguments", "key_malformed", "internal_error")  # interface.youtube_search _REASONS(R7)
+_FIND_REASONS = ("sensitive_field", "secret_on_screen", "secret_in_query", "blocked_screen", "human_control", "approval_code",
+                 "manual_site", "page_changed", "unreadable", "budget", "too_many_points",  # interface.server_find REFUSALS
+                 "absent", "bad_answer", "out_of_range", "model_error", "timeout", "point_locked")  # WS-109 found:false
 CONTROL_VOCABULARY: Dict[str, FrozenSet[str]] = {
     "status": frozenset(_APPROVAL_STATUS + ("opening", "ready")),  # + server_handoff LoginJob.status
     "state": frozenset({"headless", "headed", "switching", "failed",  # on_demand.WindowState·server_window
@@ -701,7 +704,7 @@ CONTROL_VOCABULARY: Dict[str, FrozenSet[str]] = {
                         # WS-77 data.human_handoff.state(server_control·server_handoff)
                         "waiting_human", "human_holding", "released", "request_expired", "no_window"}),
     "holder": frozenset({"agent", "human"}),  # handoff.HOLDER_AGENT·HOLDER_HUMAN
-    "reason": frozenset(_REPLAY_STOP + _BATCH_STOP + _PDF_REASONS + _YOUTUBE_REASONS + (
+    "reason": frozenset(_REPLAY_STOP + _BATCH_STOP + _PDF_REASONS + _YOUTUBE_REASONS + _FIND_REASONS + (
         "headless_ua_blocked",  # server_signals identity
         "login_recorded", "new_server_cookie", "login_ledger_unreadable", "cookies_unreadable",  # WS-58
         "already_failed", "robots_not_confirmed", "vendor_challenge", "disabled", "headed",  # headless_retry.SKIP_NOTES
@@ -772,6 +775,7 @@ CONTROL_VOCABULARY: Dict[str, FrozenSet[str]] = {
     "source": frozenset({"youtube_data_api_v3",  # interface.youtube_search SOURCE
                          # security.hitl _basis(gate_basis.source): 판정 출처 + 문맥 신호 원천(TEXT·PATH·TOKEN_SOURCES)
                          "unresolved", "form_submit", "action",
+                         "found_description",  # WS-109 화면에서 찾은 대상의 설명
                          "name", "text", "aria", "title", "child_title", "alt", "svg_title", "child_aria", "value",
                          "pseudo", "selector", "detail", "href", "formaction", "form_action",
                          "class", "id", "name_attr", "testid",

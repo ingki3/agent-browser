@@ -47,6 +47,7 @@ def _pu():
 
 #: (컨테이너, 파일) → (분류, 근거). 컨테이너만(파일 None)이면 모든 파일.
 CONTAINERS = {
+    ("order", "vision/locate.py"): (NOT_OUT, "WS-109 OpenRouter 요청 본문(제공사 고정)"),
     ("attempts", "actions/healing.py"): (CODES, "heal() → HealingResult.attempts → dispatcher data.healing_attempts"),
     ("signals", "actions/verification.py"): (SIGNALS, "verify_post_condition → PostConditionResult.signals → data.signals"),
     ("signals", "actions/dispatcher.py"): (SIGNALS, "data.signals 리터럴(navigation_started·file_saved)"),

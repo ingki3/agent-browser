@@ -34,6 +34,10 @@ NOT_OUT = "MCP 응답 출구 아님(에이전트 루프·LLM·하네스 내부·
 
 #: (키, 파일, 식) → 분류. 어휘 출처면 그 집합이 CONTROL_VOCABULARY[키] 에 든다(아래 enum 테스트).
 REVIEWED = {
+    # WS-109 browser_find_on_screen data.reason — server_find.REFUSALS 키·vision.locate.Answer.why(어휘 같음은 test_ws109b 가 고정)
+    ("reason", "interface/server_find.py", "why"): "server_find.REFUSALS 키(_find_refused 가 그 표에서 문구를 찾는다)",
+    ("reason", "interface/server_find.py", "run['why']"): "vision.locate.Answer.why(고정 넷) 또는 timeout",
+    ("risk", "interface/server_find.py", "assessed.risk"): NOT_OUT + " (WS-109 발행 장부 FoundPoint.risk — RiskLevel, 응답은 HITLDecision.risk)",
     # WS-79 data.covered_by.layer — covered_click.covered_by_view 가 COVER_LAYERS 안 값만 통과(밖이면 "other")
     ("layer", "actions/covered_click.py", "layer"): "actions.covered_click.COVER_LAYERS(covered_by_view 거름)",
     # WS-80 data.select_candidates.reason — dispatcher._select_refusal 가 select_options.FAIL_MESSAGES 키만 통과
@@ -264,6 +268,9 @@ def test_vocabulary_is_closed_words_only():
 EXEMPT = "등록 제외 + 제어 키 면제"
 #: (파일, 식) → (분류, TOOL_ID_FORMATS 이름 또는 None, 표본 생성기).
 ID_PRODUCERS = {
+    ("actions/found_point.py", "secrets.token_bytes(32)"): ("WS-109 조각·설명 지문의 프로세스 열쇠(HMAC) — 출구 아님", None, None),
+    ("actions/found_point.py", "secrets.token_hex(8)"): ("WS-109 발행 기록 id — 승인 digest 근거(상태 파일)에만, 응답 출구 아님",
+                                                        None, None),
     # WS-64: 감지 바인딩·격리 world 이름(CDP 내부), 인계 id(mh-hex8 — 모양이 바뀌지 않음, 면제하지 않음), 목록 임시 파일 이름
     ("browser/manual_watch.py", "secrets.token_hex(6)"): ("WS-64 직접 조작 감지 바인딩·격리 world 이름(CDP 내부) — 출구 아님",
                                                          None, None),
