@@ -1,7 +1,8 @@
 """WS-110 C (#260): navigate 뒤 차단 확인은 그 navigate 의 마감(timeout_ms + 50ms) 안에서만 기다린다.
 
 다 읽지 못했으면 '차단 없음'으로 치지 않는다 — 성공은 유지하되 재관찰을 요구하고 정상 기록에서 뺀다. 실패는 원래 응답 그대로.
-먼저 끝난 양성은 버리지 않는다. 다른 행동(관찰·클릭 등)의 확인은 예전 그대로다.
+먼저 끝난 양성은 버리지 않는다. 다른 행동(관찰·클릭 등)과 **오류 상태(400 이상)로 온 문서**의 확인은 예전 그대로 기다린다 —
+403 의 자동 재시도가 그 확인 결과를 신호로 쓴다.
 """
 
 from __future__ import annotations
@@ -31,7 +32,8 @@ PAGES = {
     "/captcha": Reply(CAPTCHA), "/captcha-hang": Reply(CAPTCHA + HANG), "/dcl": Reply("BODY" + HANG),
     "/spoof": Reply(CAPTCHA + "<script>Object.defineProperty(HTMLElement.prototype,'innerText',"
                               "{get(){return 'OK'}})</script>"),
-    "/denied": Reply("no", 403), "/missing": Reply("없는 문서", 404),
+    "/denied": Reply("no", 403), "/limited": Reply("slow", 429, {"Retry-After": "7"}), "/busy": Reply("busy", 503),
+    "/denied-captcha": Reply(CAPTCHA, 403), "/denied-hang": Reply("no" + HANG, 403), "/missing": Reply("없는 문서", 404),
 }
 
 
@@ -121,12 +123,28 @@ async def test_isolated_only_positive_survives_a_slow_error_document_check(serve
     assert took < 2 and r.data == want.data and r.data["challenge"]["kind"] == "captcha"
 
 
-async def test_refused_and_missing_documents_are_not_called_harmless(server, site, monkeypatch):
+@pytest.mark.parametrize("path", ["/denied", "/limited", "/busy", "/missing", "/denied-captcha", "/denied-hang"])
+async def test_documents_with_an_error_status_wait_for_the_check_as_before(server, site, monkeypatch, path):
+    """차단·속도 제한·없는 주소로 온 문서는 시한이 지나도 끝까지 확인한다 — 실패한 이동도 같다."""
+    want, _ = await _nav(server, site(path))
+    assert UNCHECKED not in str(want.data.get("hint"))
+    cancelled = _slow(monkeypatch, server, "page", "isolated", by=1.0)
+    r, took = await _nav(server, site(path))
+    assert took >= 1.0 and cancelled == []
+    assert r.data == want.data and (r.success, r.reobserve_required) == (want.success, want.reobserve_required)
+    if path != "/busy":  # 503 은 원래 표시가 없다
+        assert r.data["page_not_found"] if path == "/missing" else r.data["challenge"]
+
+
+async def test_the_status_of_another_document_does_not_lift_the_deadline(server, site, monkeypatch):
+    """앞 문서가 403 이어도 이번 문서가 200 이면, 또 상태를 모르면 마감을 지킨다."""
+    await _nav(server, site("/denied"))
     _slow(monkeypatch, server, "page", "isolated")
-    denied, _ = await _nav(server, site("/denied"))
-    assert denied.success and denied.reobserve_required and UNCHECKED in denied.data["hint"]
-    missing, _ = await _nav(server, site("/missing"))
-    assert missing.data["hint"] == UNCHECKED and "page_not_found" not in missing.data  # '차단 아님' 이라고 하지 않는다
+    r, took = await _nav(server, site("/ok"))
+    assert took < 2 and r.reobserve_required and r.data["hint"] == UNCHECKED
+    monkeypatch.setattr(server._page_status, "judge_status_for", lambda page: None)  # noqa: SLF001
+    r, took = await _nav(server, site("/denied"))
+    assert took < 2 and r.reobserve_required and r.data["hint"] == UNCHECKED
 
 
 async def test_failure_keeps_its_own_answer_and_suppresses_the_received_hint(server, site, monkeypatch):
@@ -217,29 +235,73 @@ async def test_unfinished_check_is_not_recorded_as_a_good_visit(site, monkeypatc
         assert await uses() == 1
 
 
+def _slow_checks(monkeypatch, *which, by):
+    """몇 번째 차단 확인(페이지·격리 모두)을 늦출지 정한다 — 1 = 첫 이동, 2 = 자동 재시도."""
+    for name in ("detect_challenge", "detect_challenge_strict"):
+        real, calls = getattr(challenge_mod, name), []
+
+        async def late(*args, _real=real, _calls=calls, **kwargs):
+            _calls.append(1)
+            if len(_calls) in which:
+                await asyncio.sleep(by)
+            return await _real(*args, **kwargs)
+
+        monkeypatch.setattr(challenge_mod, name, late)
+
+
+@pytest.mark.parametrize("second", ["200", "timeout", "403"])
+async def test_a_late_check_of_a_403_still_leads_to_the_retry(monkeypatch, second):
+    """첫 403 의 확인이 시한을 넘겨도 자동 재시도는 돌고, 결과는 늦지 않은 때와 같다."""
+    from test_ws44_headless_retry import local_site
+
+    answers = []
+    for late in (False, True):
+        with local_site() as other, monkeypatch.context() as m:
+            if second == "timeout":
+                other.success_body = b"<!doctype html>SECOND<script src='/never'></script>"
+            other.retry_status = 403 if second == "403" else 200
+            with serve({}) as hang:
+                other.success_body = other.success_body.replace(b"/never", hang("/never").encode())
+                async with BrowserMCPServer(recipes=False) as server:
+                    if late:
+                        _slow_checks(m, 1, by=1.2)
+                    r, took = await _nav(server, other.url + "/read")
+                    assert len(other.received("/read")) == 2 and (took >= 1.2) is late
+                    answers.append((r.success, r.error_code, r.reobserve_required, r.data["last_http_status"],
+                                    r.data["challenge"], r.data.get("hint"), r.data["identity"],
+                                    server._headless_retry.state(other.url)))  # noqa: SLF001
+    assert answers[0] == answers[1]
+    assert answers[1][0] is (second != "timeout") and answers[1][-1] == ("succeeded" if second == "200" else "failed")
+
+
 async def test_unfinished_check_is_not_a_success_of_the_name_retry(monkeypatch):
+    """재시도는 별도의 이동이라 자기 마감을 새로 갖는다 — 200 으로 온 재시도 문서의 확인은 그 마감에서 끊긴다."""
     from test_ws44_headless_retry import local_site
 
     with local_site() as other:
         async with BrowserMCPServer(recipes=False) as server:
             origin = other.url
-            real = challenge_mod.detect_challenge_strict
-            calls = []
-
-            async def second_slow(*args, **kwargs):
-                calls.append(1)
-                if len(calls) > 1:
-                    await asyncio.sleep(5)
-                return await real(*args, **kwargs)
-
-            monkeypatch.setattr(challenge_mod, "detect_challenge_strict", second_slow)
+            _slow_checks(monkeypatch, 2, by=5.0)
             kept = []
             monkeypatch.setattr(server._headless_retry, "commit_success", lambda *a: kept.append(a))  # noqa: SLF001
-            r, _ = await _nav(server, origin + "/read", ms=1500)
-            assert kept == []
+            r, took = await _nav(server, origin + "/read", ms=1500)
+            assert kept == [] and took < 4
             assert r.data["identity"]["reason"] == "headless_ua_blocked" and "retry_failed" not in r.data["identity"]
             assert r.reobserve_required and UNCHECKED in r.data["hint"]
             assert server._headless_retry.state(origin) is None  # noqa: SLF001 - 성공도 실패도 아님
+
+
+async def test_a_retry_refused_again_is_checked_to_the_end(monkeypatch):
+    from test_ws44_headless_retry import local_site
+
+    with local_site() as other:
+        other.retry_status = 403
+        async with BrowserMCPServer(recipes=False) as server:
+            _slow_checks(monkeypatch, 2, by=1.2)
+            r, took = await _nav(server, other.url + "/read")
+            assert took >= 1.2 and r.data["challenge"]["kind"] == "blocked" and r.data["identity"]["retry_failed"]
+            assert UNCHECKED not in str(r.data.get("hint")) and r.reobserve_required is False
+            assert server._headless_retry.state(other.url) == "failed"  # noqa: SLF001
 
 
 async def test_normal_navigate_makes_no_extra_round_trip(server, site, monkeypatch):

@@ -1151,7 +1151,9 @@ class SignalsMixin:
 
             from browser import challenge as challenge_mod
 
-            nav_deadline = self._navigate_deadline(result)
+            # WS-110 C R1: 오류 상태(400 이상)로 온 문서는 자르지 않는다 — 403 자동 재시도·차단 표시가 이 확인을 신호로 쓴다.
+            refused = isinstance(judge_status, int) and judge_status >= 400
+            nav_deadline = None if refused else self._navigate_deadline(result)
             # WS-85 (#171, 리뷰 B1·NB2): 같은 프로브를 격리 world 에서도(페이지가 innerText·title getter 를 바꿔도 원본)
             # 평가해 격리 결과를 먼저, 없으면 페이지 결과(OR). 격리 판독 실패는 지금처럼 페이지 결과만(challenge.py·loop 불변).
             both = asyncio.gather(

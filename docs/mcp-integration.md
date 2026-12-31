@@ -144,7 +144,7 @@ browser_navigate          URL 이동
 
 `browser_navigate` 가 시간 초과로 실패해도 서버가 HTML 문서를 보내기 시작했을 수 있습니다(WS-110 #311). **이 이동**의 2xx·3xx 응답으로 열린 문서가 지금도 그대로 있으면 `data.hint` 가 "문서 응답 수신, 내용 준비 미확인"으로 시작합니다. 실패는 그대로 실패이고 본문이 다 왔다는 뜻도 아닙니다 — `browser_extract`·`browser_observe_page` 로 확인하거나 `wait_until="commit"` 으로 다시 여십시오. 응답이 전혀 없었거나 차단·캡차 화면이면 예전 안내가 나옵니다. `last_http_status` 는 이전 페이지의 값일 수 있으니 근거로 쓰지 마십시오.
 
-`browser_navigate` 의 차단·캡차 확인은 `timeout_ms`(+50ms) 안에서만 기다립니다(WS-110 #260, `timeout_ms=0` 은 제한 없음). 시간이 다 돼 확인을 마치지 못한 성공은 `reobserve_required=true` 와 `data.hint` 의 **"차단 확인 미완료 — 재관찰 전 진행 금지"** 로 알립니다. 이때 `data.challenge: null` 은 '차단 없음'이 **아니라** '모름'이니 `browser_observe_page` 로 다시 보고 판단하십시오. 이런 이동은 레시피·기억한 페이지에 정상 방문으로 남지 않습니다. 이동 실패면 원래 실패 응답 그대로입니다.
+`browser_navigate` 의 차단·캡차 확인은 `timeout_ms`(+50ms) 안에서만 기다립니다(WS-110 #260, `timeout_ms=0` 은 제한 없음). 시간이 다 돼 확인을 마치지 못한 성공은 `reobserve_required=true` 와 `data.hint` 의 **"차단 확인 미완료 — 재관찰 전 진행 금지"** 로 알립니다. 이때 `data.challenge: null` 은 '차단 없음'이 **아니라** '모름'이니 `browser_observe_page` 로 다시 보고 판단하십시오. 이런 이동은 레시피·기억한 페이지에 정상 방문으로 남지 않습니다. 이동 실패면 원래 실패 응답 그대로입니다. 지금 문서가 **HTTP 400 이상**으로 왔으면(403·429·404 등) 이 시한을 적용하지 않고 끝까지 확인하므로 `timeout_ms` 보다 늦게 돌아올 수 있습니다. 403 뒤의 자동 재시도(`data.identity`)는 별도의 이동이라 시한도 새로 셉니다.
 
 글자가 나타나기를 기다리려면 `browser_wait_for(condition="selector", selector="text=결제 완료")` 를 쓰십시오(WS-110 #279). `text=` 뒤 글자는 **부분 일치**이고 영문 대소문자를 가리지 않습니다. 따옴표로 감싸면(`text="결제 완료"`) 요소 글자와 **정확히 일치**할 때만 맞습니다. 숨은 요소(`hidden`·`display:none`)는 보일 때까지 기다리지만, 투명한 글자(`opacity:0`)는 보이는 것으로 칩니다. 글자가 **사라지기를 기다리는 조건은 없습니다**. `condition:"text"` 는 `E_FEATURE_NOT_IMPLEMENTED` 와 함께 이 방법을 알려 줍니다.
 
