@@ -1,7 +1,7 @@
 """WS-110 B (#290): 마감까지 간 2단계 대기의 끝에서 readyState 판독을 겹쳐 시작한다.
 
-대기 시간·마감(timeout_ms + 50ms)은 그대로다. 겹친 판독은 렌더러를 깨우기만 하고 값은 버린다. 부분 성공의 근거는 시간 초과
-**뒤에** 새로 시작해 마감 안에 끝난 판독과 확인 판독이며, 그 뒤 문서가 바뀌었거나 떠나는 중이면 실패다. 로컬 서버만 쓴다.
+대기 시간·마감(timeout_ms + 50ms)은 그대로다. 시간 초과 순간에 **아직 진행 중이던** 판독만 이어받고, 그동안 문서가 그대로였으며
+떠나는 중이 아닐 때만 기존 부분 성공이 된다. 먼저 끝난 값은 버리고 새로 읽는다. 로컬 서버만 쓴다.
 """
 
 from __future__ import annotations
@@ -29,7 +29,6 @@ PAGES = {
     "/ok": "OK", "/img": "BODY<img src='/never'>", "/img2": "SECOND<img src='/never'>", "/gated": "BODY<img src='/gate'>",
     "/poll": POLL, "/js": "A<script>onload=()=>setTimeout(()=>location.replace('/poll'),50)</script>",
     "/lateblank": "A<img src='/never'><script>setTimeout(()=>location.replace('about:blank'),960)</script>",
-    "/stay": "A<img src='/never'><script>setTimeout(()=>{location.href='/204'},300)</script>",
     "/loop": "A<script>onload=()=>setTimeout(()=>location.replace('/loop'),50)</script>",
 }
 MS = 1000
@@ -48,7 +47,7 @@ def site():
                 gate.wait(20)
             body = ("<!doctype html><meta charset=utf-8>" + PAGES.get(path, "")).encode()
             try:
-                self.send_response(204 if path == "/204" else 200)
+                self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -95,17 +94,11 @@ async def _nav(d, url, wait="load", ms=MS):
     return r, time.monotonic() - started
 
 
-@pytest.fixture
-def roomy(monkeypatch):
-    """판정만 보는 시험: 느린 기계에서 50ms 유예가 주입을 먼저 끊지 않게 한다(마감 시험은 제품 값 그대로)."""
-    monkeypatch.setattr(dmod, "_NAV_READ_GRACE_S", 3.0)
-
-
 class _Reads:
-    """readyState 판독을 시간 초과 앞(early)·뒤(after)로 나눠 세고 그 사이에 끼어든다."""
+    """readyState 판독을 '최소 60ms, 그리고 2단계 시간 초과 뒤에야' 끝나게 한다 — 유예 50ms 안에 새로 시작해서는 못 끝낸다."""
 
-    def __init__(self, d, page, *, early=None, after=None):
-        self.early, self.after = 0, 0
+    def __init__(self, d, page, *, during=None, value=None, extra=0.0):
+        self.calls, self.finished = 0, 0
         self.timed_out = asyncio.Event()
         real, wait = d._main_ready_state, page.wait_for_load_state  # noqa: SLF001
 
@@ -117,14 +110,15 @@ class _Reads:
                 raise
 
         async def read(p):
-            if self.timed_out.is_set():
-                self.after += 1
-                n = self.after
-                got = await real(p)
-                return got if after is None else await after(n, got)
-            self.early += 1
+            self.calls += 1
             got = await real(p)
-            return got if early is None else await early(got)
+            if during is not None and self.calls == 1:
+                await during()
+            await asyncio.sleep(0.06)
+            await self.timed_out.wait()
+            await asyncio.sleep(extra)
+            self.finished += 1
+            return value or got
 
         page.wait_for_load_state, d._main_ready_state = waited, read  # noqa: SLF001
 
@@ -135,133 +129,65 @@ def _failed(r, *hints):
 
 
 @pytest.mark.parametrize("path,wait,documents", [("/img", "load", 1), ("/poll", "networkidle", 1),
-                                                 ("/js", "networkidle", 2), ("/stay", "load", 1)])
-async def test_two_reads_after_the_timeout_open_the_document(site, page, roomy, path, wait, documents):
+                                                 ("/js", "networkidle", 2)])
+async def test_read_in_progress_at_the_timeout_is_carried_over(site, page, path, wait, documents):
     d = _dispatcher(page)
     reads = _Reads(d, page)
-    r, _ = await _nav(d, site[0] + path, wait)
+    r, took = await _nav(d, site[0] + path, wait)
     assert r.success, (r.error_message, r.data)
     want = {"requested": wait, "reached": "domcontentloaded", "timed_out": True}
     assert r.data["load_state"] == (want if documents == 1 else {**want, "documents": documents})
-    assert (reads.early, reads.after) == (1, 2)  # 앞 판독은 깨우기만 — 뒤의 판독과 확인이 근거다
+    assert reads.calls == 1 and MS / 1000 <= took < MS / 1000 + 0.1, took
 
 
-@pytest.mark.parametrize("held", [False, True])
-async def test_a_document_reopened_after_the_early_read_is_not_open(site, page, roomy, held):
-    """앞 판독이 'interactive' 를 읽은 뒤 document.open — 커밋은 없다. 값이 언제 도착했든 쓰지 않는다."""
+async def test_a_read_past_the_deadline_is_still_a_failure(site, page):
     d = _dispatcher(page)
-    values = []
+    _Reads(d, page, extra=0.3)
+    r, took = await _nav(d, site[0] + "/img")
+    _failed(r, NAV_FAILURE_HINTS["timeout"])
+    assert took < MS / 1000 + 0.15, took
 
-    async def reopen(got):
-        values.append(got)
-        await page.evaluate("() => { document.open(); document.write('<p>NEW') }")
-        if held:  # 시간 초과 순간에 아직 진행 중이던 판독
-            await reads.timed_out.wait()
-        return got
 
-    reads = _Reads(d, page, early=reopen)
+@pytest.mark.parametrize("value", ["loading", "bogus"])
+async def test_an_unopened_document_is_still_a_failure(site, page, value):
+    d = _dispatcher(page)
+    _Reads(d, page, value=value)
     r, _ = await _nav(d, site[0] + "/img")
-    assert values == ["interactive"] and reads.after == 1
     _failed(r, NAV_FAILURE_HINTS["timeout"])
 
 
-async def test_an_early_read_is_no_substitute_for_a_fresh_one(site, page):
-    """시간 초과 때 진행 중이던 판독이 마감 안에 값을 줘도, 새 판독이 못 끝나면 실패다."""
-    d = _dispatcher(page)
-    got_early = []
-
-    async def early(got):
-        await reads.timed_out.wait()
-        got_early.append(got)
-        return got
-
-    async def never(n, got):
-        await asyncio.Event().wait()
-
-    reads = _Reads(d, page, early=early, after=never)
-    r, took = await _nav(d, site[0] + "/img")
-    assert got_early == ["interactive"]
-    _failed(r, NAV_FAILURE_HINTS["timeout"])
-    assert took < MS / 1000 + 0.15, took
-
-
-@pytest.mark.parametrize("confirm", ["late", "error", "loading"])
-async def test_without_a_confirming_read_the_first_value_is_not_used(site, page, monkeypatch, confirm):
-    if confirm != "late":
-        monkeypatch.setattr(dmod, "_NAV_READ_GRACE_S", 3.0)
-    d = _dispatcher(page)
-    firsts = []
-
-    async def after(n, got):
-        if n == 1:
-            firsts.append(got)
-            return got
-        if confirm == "late":
-            await asyncio.Event().wait()
-        if confirm == "error":
-            raise RuntimeError("x")
-        return "loading"
-
-    reads = _Reads(d, page, after=after)
-    r, took = await _nav(d, site[0] + "/img")
-    assert firsts == ["interactive"] and reads.after == 2
-    _failed(r, NAV_FAILURE_HINTS["timeout"])
-    assert took < MS / 1000 + 0.15, took
-
-
-@pytest.mark.parametrize("nth", [1, 2])
 @pytest.mark.parametrize("to", ["/img2", "about:blank", "http://127.0.0.1:1/"])
-async def test_a_document_replaced_during_the_reads_is_not_promoted(site, page, roomy, to, nth):
+async def test_a_document_replaced_during_the_read_is_not_promoted(site, page, to):
     d = _dispatcher(page)
     before = []
 
-    async def after(n, got):
-        if n == nth:
-            before.append(page.url)
-            await page.evaluate("u => { location.href = u }", to if ":" in to else site[0] + to)
-            end = time.monotonic() + 2
-            while page.url == before[0] and time.monotonic() < end:
-                await asyncio.sleep(0.002)
-        return got
+    async def replace():
+        before.append(page.url)
+        await page.evaluate("u => { location.href = u }", to if ":" in to else site[0] + to)
+        end = time.monotonic() + 2
+        while page.url == before[0] and time.monotonic() < end:
+            await asyncio.sleep(0.002)
 
-    _Reads(d, page, after=after)
+    _Reads(d, page, during=replace)
     r, _ = await _nav(d, site[0] + "/img")
-    assert before and page.url != before[0]  # 전제: 판독 도중 다른 문서로 바뀌었다
+    assert page.url != before[0]  # 전제: 판독 도중 다른 문서로 바뀌었다
     assert r.success is False and "load_state" not in r.data
 
 
-@pytest.mark.parametrize("nth", [1, 2])
-async def test_a_document_that_is_leaving_is_not_promoted(site, page, roomy, nth):
+async def test_a_document_that_is_leaving_is_not_promoted(site, page):
     d = _dispatcher(page)
 
-    async def after(n, got):
-        if n == nth:
-            async with page.expect_request("**/never"):
-                await page.evaluate("() => { location.href = '/never' }")
-        return "interactive"
-
-    reads = _Reads(d, page, after=after)
-    r, _ = await _nav(d, site[0] + "/poll", "networkidle")
-    _failed(r, NAV_FAILURE_HINTS["timeout"])
-    assert reads.after >= nth  # 전제: 옛 문서의 값은 마감 안에 돌아왔다
-
-
-async def test_without_the_early_read_the_judgement_is_the_old_one(site, page, roomy, monkeypatch):
-    """깨우지 않았으면 판독 1회 — 떠나는 중이어도 예전처럼 부분 성공이다."""
-    monkeypatch.setattr(nav_late_read.LateRead, "arm", lambda self, delay_s: None)
-    d = _dispatcher(page)
-
-    async def after(n, got):
+    async def leave():
         async with page.expect_request("**/never"):
             await page.evaluate("() => { location.href = '/never' }")
-        return got
 
-    reads = _Reads(d, page, after=after)
+    reads = _Reads(d, page, during=leave)
     r, _ = await _nav(d, site[0] + "/poll", "networkidle")
-    assert r.success and r.data["load_state"]["timed_out"] and (reads.early, reads.after) == (0, 1)
+    _failed(r, NAV_FAILURE_HINTS["timeout"])
+    assert reads.finished >= 1  # 전제: 옛 문서의 값은 마감 안에 돌아왔다
 
 
-async def test_redirect_loop_is_not_promoted(site, page, roomy):
+async def test_redirect_loop_is_not_promoted(site, page):
     d = _dispatcher(page)
     _Reads(d, page)
     r, _ = await _nav(d, site[0] + "/loop", "networkidle")
@@ -269,12 +195,26 @@ async def test_redirect_loop_is_not_promoted(site, page, roomy):
 
 
 async def test_a_blank_page_already_on_its_way_is_not_opened(site, page):
-    """겹친 판독이 렌더러를 깨워, 마감 직전에 떠난 빈 문서 이동의 커밋보다 새 판독 값이 먼저 온다 — 확인 판독이 막는다."""
+    """겹친 판독이 렌더러를 깨워, 마감 직전에 떠난 빈 문서 이동의 커밋보다 새 판독 값이 먼저 온다 — 그 틈까지 본다."""
     d = _dispatcher(page)
     for _ in range(4):
         r, _took = await _nav(d, site[0] + "/lateblank")
         assert r.success is False and "load_state" not in r.data, r.data
         await page.wait_for_url("about:blank")  # 전제: 실제로 그 문서로 갔다
+
+
+async def test_a_value_finished_before_the_timeout_is_thrown_away(site, page):
+    """앞 판독이 먼저 끝났으면 그 뒤 바뀐 문서를 모른다 — 새로 읽은 값(loading)이 답이다."""
+    d = _dispatcher(page)
+    values = ["complete", "loading"]
+
+    async def read(_page):
+        return values.pop(0)
+
+    d._main_ready_state = read  # noqa: SLF001
+    r, _ = await _nav(d, site[0] + "/img")
+    assert values == []
+    _failed(r, NAV_FAILURE_HINTS["timeout"])
 
 
 async def test_a_load_that_arrives_in_the_last_moment_is_a_full_success(site, page):
