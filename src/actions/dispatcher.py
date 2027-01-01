@@ -80,14 +80,6 @@ logger = logging.getLogger(__name__)
 _monotonic = time.monotonic
 #: navigate 추가 판독(readyState)이 쓸 수 있는 timeout_ms 너머 유예(WS-69 R2) — 반환 ≤ timeout_ms + 100ms.
 _NAV_READ_GRACE_S = 0.05
-#: WS-110 B (#290): 마감까지 쓰는 2단계 대기의 끝에서 readyState 판독을 겹쳐 시작하는 앞당김 — min(이 값, 단계 잔여의 10%).
-#: 대기 시간은 줄이지 않고 마감도 늘리지 않는다(유예 50ms 를 판독이 온전히 쓰지 못하던 것만 보완).
-_NAV_READ_LEAD_S = 0.075
-_NAV_READ_LEAD_RATIO = 0.1
-#: 이어받은 판독 값과 이미 시작된 이동의 커밋이 뒤바뀌어 도착하는 틈(실측 — 쉬는 기계에서 최대 8ms).
-_NAV_READ_SETTLE_S = 0.008
-#: 새로 읽은 값을 한 번 더 확인하는 왕복의 상한 — 넘으면 처음 값(그동안 문서가 바뀌었는지는 커밋 수로 본다).
-_NAV_READ_CONFIRM_S = 0.02
 #: WS-93 (#271-2, 사용자 결정 A): 계약 기본 timeout_ms(NavigateInput 15000)의 networkidle 은 load 뒤 최대 3초만 더 기다린다.
 #: 서버가 기본값을 채우므로(model_dump) '명시'는 기본값과 다른 값으로만 구분된다(리뷰 B3) — 그 값은 기준 그대로.
 _NAV_IDLE_CAP_MS = 3000.0
@@ -7570,12 +7562,6 @@ class ActionDispatcher:
             owner.setdefault("nav_deadline", read_deadline)
         failed_navs = self._watch_failed_navigations(page)
         commits = self._watch_document_commits(page)  # goto 전 — 이동 전체의 문서 커밋을 센다
-        late = None
-        if timeout_ms and requested in ("load", "networkidle"):
-            from actions.nav_late_read import LateRead
-
-            # WS-110 B: 2단계 대기가 마감까지 갈 때만 끝에서 판독을 겹친다.
-            late = LateRead(page, lambda: commits["count"], lambda: self._main_ready_state(page), loop)
         receipt = self._nav_receipt(page) if requested != "commit" else None  # WS-110 A: 이 goto 의 문서 응답 기록
         try:
             try:
@@ -7606,19 +7592,14 @@ class ActionDispatcher:
                         if requested == "networkidle" and timeout_ms == _NAV_IDLE_CAP_DEFAULT_TIMEOUT_MS:
                             # WS-93: load 까지는 남은 예산, 그 뒤 networkidle 은 min(남은 예산, 3초). 못 닿으면 아래 기존
                             # 부분 성공 그대로(reached 는 'domcontentloaded' — 어휘·hint 불변, 리뷰 B2 a).
-                            self._arm_late_read(late, remaining)
                             await page.wait_for_load_state("load", timeout=remaining)
-                            late.disarm()
                             left = timeout_ms - (_monotonic() - started) * 1000
                             if left < 1:
                                 # timeout=0 은 무한 대기 — 부르지 않고 2단계 시간 초과로 본다(NN3).
                                 timed_out = PlaywrightTimeoutError(f"Timeout {timeout_ms}ms exceeded.")
                             else:
-                                if left <= _NAV_IDLE_CAP_MS:  # 3초 상한에서 끝나면 판독할 시간이 이미 남는다
-                                    self._arm_late_read(late, left)
                                 await page.wait_for_load_state("networkidle", timeout=min(left, _NAV_IDLE_CAP_MS))
                         else:
-                            self._arm_late_read(late, remaining)
                             await page.wait_for_load_state(requested, timeout=remaining)
                     except PlaywrightTimeoutError as exc:
                         timed_out = exc  # 이것만 부분 성공 후보(N2) — 닫힘 등은 아래 기존 분류
@@ -7626,7 +7607,7 @@ class ActionDispatcher:
                         return self._navigate_failure(action, exc)
                 if timed_out is not None:
                     seen_before_read = commits["count"]  # WS-92: 판독 중 커밋 여부를 가리려고 판독 전 값을 둔다
-                    ready = await self._ready_state_at_deadline(page, read_deadline, loop, late)
+                    ready = await self._bounded_ready_state(page, read_deadline, loop)
                     # ── 마지막 await 뒤: 아래는 모두 동기 판정(그 사이 문서가 바뀔 수 없다) ──
                     if _is_error_document(page.url):
                         return self._error_document_failure(action, page.url, failed_navs)
@@ -7664,8 +7645,6 @@ class ActionDispatcher:
         finally:
             self._unwatch_document_commits(commits)
             self._unwatch_failed_navigations(page, failed_navs)
-            if late is not None:
-                await late.close()
             if receipt is not None:
                 receipt.close()
 
@@ -7680,36 +7659,6 @@ class ActionDispatcher:
         if stale is not None:
             stale.close()
         return NavReceipt(page)
-
-    @staticmethod
-    def _arm_late_read(late: Any, remaining_ms: float) -> None:
-        """마감까지 가는 대기 직전 — 끝에서 min(75ms, 잔여 10%) 앞에 판독을 예약한다(WS-110 B). 무제한(0)이면 없다."""
-        if late is None:
-            return
-        remaining = remaining_ms / 1000
-        late.arm(remaining - min(_NAV_READ_LEAD_S, remaining * _NAV_READ_LEAD_RATIO))
-
-    async def _ready_state_at_deadline(self, page: Any, deadline: Optional[float], loop: Any, late: Any) -> Optional[str]:
-        """2단계 시간 초과 뒤의 readyState (WS-110 B, #290).
-
-        대기 끝에 겹쳐 시작한 판독이 **아직 진행 중**이면 그것을 마감까지 이어받는다 — 그동안 문서가 그대로였고 떠나는 중이
-        아닐 때만 값을 쓴다. 이어받을 것이 없거나 값이 증명되지 않으면 기존처럼 남은 시간 안에 새로 읽는다(기준과 같은 판정).
-        """
-        if late is not None and deadline is not None and late.running() is not None:
-            await asyncio.wait({late.running()}, timeout=max(0.0, deadline - loop.time()))
-            if late.proven(deadline) is not None:
-                await asyncio.sleep(max(0.0, min(_NAV_READ_SETTLE_S, deadline - loop.time())))
-                return late.proven(deadline)  # 이미 시작된 이동의 커밋이 도착할 틈까지 동기로 다시 본다
-        value = await self._bounded_ready_state(page, deadline, loop)
-        if late is not None and late.woke and value in ("interactive", "complete"):
-            # 겹친 판독이 렌더러를 깨워 둬서 이 판독은 기준의 첫 판독보다 빠르다 — 기준에서는 먼저 보이던 커밋(막 떠난
-            # about:blank 이동은 요청 이벤트도 없다)을 앞지른다. 한 번 더 왕복해 그 틈을 기준과 같게 한다. 부하로 그 왕복이
-            # 늦으면 기다린 시간이 그 틈을 대신한다 — 기준이 성공으로 읽은 값을 버리지 않는다.
-            limit = min(deadline, loop.time() + _NAV_READ_CONFIRM_S)
-            again = await self._bounded_ready_state(page, limit, loop)
-            if again is not None or loop.time() < limit:
-                return again
-        return value
 
     async def _bounded_ready_state(self, page: Any, deadline: Optional[float], loop: Any) -> Optional[str]:
         """주 프레임 readyState 를 navigate 예산(deadline, loop 시각) 안에서 읽는다 — 넘기거나 못 읽으면 None (WS-69 R2)."""
