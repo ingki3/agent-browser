@@ -22,6 +22,7 @@ class LateRead:
         #: 주 프레임 문서 요청 중 아직 커밋도 실패도 하지 않은 것 — 있으면 지금 문서는 떠나는 중이다.
         self._leaving: List[Any] = []
         self._task: Optional["asyncio.Task[Any]"] = None
+        self._retired: List["asyncio.Task[Any]"] = []
         #: 판독을 실제로 시작한 때의 커밋 수(시작 전이면 None).
         self._began: Optional[int] = None
         #: 판독이 끝난 시각.
@@ -81,8 +82,7 @@ class LateRead:
         task, self._task, self._began = self._task, None, None
         if task is not None:
             task.cancel()
-            # 기다리지 않는다 — 취소된 작업은 루프가 끝낸다. 그 사이 난 판독 오류만 여기서 거둔다(미회수 경고 방지).
-            task.add_done_callback(lambda t: t.cancelled() or t.exception())
+            self._retired.append(task)
 
     def running(self) -> Optional["asyncio.Task[Any]"]:
         """시작했고 아직 끝나지 않은 판독 — 없으면 None(시작 전·이미 끝난 값은 버린다)."""
@@ -113,7 +113,9 @@ class LateRead:
             except Exception:  # noqa: BLE001 — 닫힌 페이지: 무해
                 pass
 
-    def close(self) -> None:
-        """리스너와 작업을 놓는다. **동기** — 정리 중에 취소돼도 뒤의 해제가 빠지지 않는다."""
+    async def close(self) -> None:
         self._unwatch()
         self.disarm()
+        retired, self._retired = self._retired, []
+        if retired:
+            await asyncio.gather(*retired, return_exceptions=True)
