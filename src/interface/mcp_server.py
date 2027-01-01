@@ -65,6 +65,9 @@ from interface.server_schema import (  # noqa: E402,F401
     CHALLENGE_NOTE,
     CHALLENGE_NOTE_HOME,
     CHALLENGE_REF,
+    FIND_INSTRUCTIONS,
+    FIND_SPEC,
+    FIND_TOOL,
     _ACTION_BOUNDARY_KEYS,
     OBSERVE_INSTRUCTIONS,
     RECIPE_INSTRUCTIONS,
@@ -85,6 +88,7 @@ from interface.server_schema import (  # noqa: E402,F401
     build_tool_schema,
     compact_schema,
     declared_args,
+    server_tool_spec,
     tool_name,
     undeclared_keys,
 )
@@ -172,6 +176,7 @@ from interface.server_tools import (  # noqa: E402,F401
 from interface.server_manual import ManualSiteMixin  # noqa: E402,F401
 from interface.server_batch import BatchMixin  # noqa: E402,F401
 from interface.server_control import ControlWindowMixin  # noqa: E402,F401
+from interface.server_find import FindMixin  # noqa: E402,F401
 from interface.server_elicit import (  # noqa: E402,F401
     CURRENT_ELICITOR,
     ELICIT_TIMEOUT_S,
@@ -220,7 +225,7 @@ RELEASE_RECOVERY_WAIT_S = 10.0
 
 
 class BrowserMCPServer(WorkspaceMixin, ToolsMixin, HitlMixin, ElicitMixin, SignalsMixin, DisplayMixin, HandoffMixin,
-                       WindowMixin, LifecycleMixin, ManualSiteMixin, BatchMixin, ControlWindowMixin):
+                       WindowMixin, LifecycleMixin, ManualSiteMixin, BatchMixin, ControlWindowMixin, FindMixin):
     """19종 툴을 노출하는 MCP 서버.
 
     실제 MCP SDK 바인딩은 `create_server()`에서 수행하고, 본 클래스는
@@ -251,7 +256,10 @@ class BrowserMCPServer(WorkspaceMixin, ToolsMixin, HitlMixin, ElicitMixin, Signa
         headless_retry: bool = True,
         manual_sites: Any = None,
         locale: Any = "ko-KR",
+        vision_locate: bool = False,
     ) -> None:
+        #: WS-109 화면에서 위치 찾기(serve --vision-locate). 기본 끔 — 꺼져 있으면 도구·안내·추가 왕복이 없다.
+        self.vision_locate = bool(vision_locate)
         #: WS-97 (#293): 브라우저 언어(serve --locale, 기본 ko-KR, None = 덮어쓰지 않음) — BrowserCore(locale=) 로 전달.
         from browser.core import parse_locale
 
@@ -503,6 +511,7 @@ def create_server(
     headless_retry: bool = True,
     manual_sites: Any = None,
     locale: Any = "ko-KR",
+    vision_locate: bool = False,
 ):
     """MCP SDK에 바인딩된 서버 인스턴스를 생성한다.
 
@@ -510,7 +519,9 @@ def create_server(
     지연 import한다.
     """
     from mcp.server import Server
-    from mcp.types import TextContent, Tool
+    from mcp.types import ImageContent, TextContent, Tool
+
+    from interface.server_image import SCREENSHOT_TOOL, screenshot_blocks
 
     backend = BrowserMCPServer(
         mode=mode,
@@ -531,8 +542,9 @@ def create_server(
         headless_retry=headless_retry,
         **({"manual_sites": manual_sites} if manual_sites is not None else {}),
         **({} if locale == "ko-KR" else {"locale": locale}),
+        **({"vision_locate": True} if vision_locate else {}),
     )
-    instructions = _server_instructions(recipes)
+    instructions = _server_instructions(recipes) + ("\n" + FIND_INSTRUCTIONS if vision_locate else "")
 
     def _build_tools() -> List[Tool]:
         """툴 정의를 SDK 타입으로 변환한다.
@@ -547,7 +559,7 @@ def create_server(
         """
         field = "input_schema" if "input_schema" in Tool.model_fields else "inputSchema"
         out: List[Tool] = []
-        for spec in build_listed_tools(recipes):  # 액션 툴 19종 + 서버 도구(WS-29·WS-38)
+        for spec in build_listed_tools(recipes, vision_locate):  # 액션 툴 19종 + 서버 도구(WS-29·WS-38·WS-109)
             kwargs = {
                 "name": spec["name"],
                 "description": spec["description"],
@@ -559,18 +571,22 @@ def create_server(
     async def _list_tools_impl() -> List[Tool]:
         return _build_tools()
 
-    async def _call_tool_body(name: str, arguments: Dict[str, Any]) -> List[TextContent]:
-        if name in SERVER_TOOLS and (recipes or name != RECIPE_TOOL):
+    async def _call_tool_body(name: str, arguments: Dict[str, Any]) -> List[Any]:
+        if server_tool_spec(name, vision_locate) is not None and (recipes or name != RECIPE_TOOL):
             import json
 
             payload = await backend.call_server_tool(name, arguments)
             return [TextContent(type="text", text=json.dumps(
                 payload, ensure_ascii=False, separators=(",", ":")))]
+        if name == SCREENSHOT_TOOL:
+            # WS-109: 글자 블록 + 이 호출이 찍은 이미지 블록 하나.
+            return await screenshot_blocks(lambda: backend.call_tool(name, arguments), backend._error_result,
+                                           envelope_json, TextContent, ImageContent)
         result = await backend.call_tool(name, arguments)
         # WS-30b: 기본값 필드를 뺀 봉투(빠진 필드 = 계약 기본값, ENVELOPE_RULE).
         return [TextContent(type="text", text=envelope_json(result))]
 
-    async def _call_tool_impl(name: str, arguments: Dict[str, Any]) -> List[TextContent]:
+    async def _call_tool_impl(name: str, arguments: Dict[str, Any]) -> List[Any]:
         # WS-52 R1: one barrier for every MCP request, before the branch and any await.
         with backend.tool_entry(name):
             try:
@@ -592,7 +608,7 @@ def create_server(
             server.instructions = instructions  # type: ignore[attr-defined]
         server.list_tools()(_list_tools_impl)  # type: ignore[attr-defined]
 
-        async def _call_tool_v1(name: str, arguments: Dict[str, Any]) -> List[TextContent]:
+        async def _call_tool_v1(name: str, arguments: Dict[str, Any]) -> List[Any]:
             # WS-56: 이 호출을 보낸 클라이언트 세션(elicitation 요청 통로) — 1.x 는 request_context.
             try:
                 rc = server.request_context
@@ -641,10 +657,12 @@ def _server_instructions(recipes: bool) -> str:
     from actions.pdf_document import PDF_INSTRUCTIONS
     from browser.headless_retry import IDENTITY_INSTRUCTIONS
     from interface.server_batch import INSTRUCTIONS as BATCH_INSTRUCTIONS
+    from interface.server_image import SCREENSHOT_INSTRUCTIONS
 
     return ((RECIPE_INSTRUCTIONS + "\n" if recipes else "") + OBSERVE_INSTRUCTIONS + "\n"
             + ROBOTS_INSTRUCTIONS + "\n" + PDF_INSTRUCTIONS + "\n" + IDENTITY_INSTRUCTIONS
-            + "\n" + YOUTUBE_INSTRUCTIONS + "\n" + BATCH_INSTRUCTIONS + "\n" + WORKSPACE_INSTRUCTIONS)
+            + "\n" + YOUTUBE_INSTRUCTIONS + "\n" + BATCH_INSTRUCTIONS + "\n" + SCREENSHOT_INSTRUCTIONS
+            + "\n" + WORKSPACE_INSTRUCTIONS)
 
 
 async def run_stdio(
@@ -670,6 +688,7 @@ async def run_stdio(
     workspace: Optional[str] = None,
     manual_sites: Any = None,
     locale: Any = "ko-KR",
+    vision_locate: bool = False,
 ) -> None:
     """stdio 트랜스포트로 MCP 서버를 구동한다.
 
@@ -707,6 +726,7 @@ async def run_stdio(
         **({} if headless_retry else {"headless_retry": False}),
         **({"manual_sites": manual_sites} if manual_sites is not None else {}),
         **({} if locale == "ko-KR" else {"locale": locale}),
+        **({"vision_locate": True} if vision_locate else {}),
     )
     # WS-29: 사람 인계 통로(상태 디렉터리)를 브라우저보다 먼저 연다 — 사람이 server_id 로 고른다.
     server_id = backend.open_handoff() if hasattr(backend, "open_handoff") else None
@@ -717,6 +737,15 @@ async def run_stdio(
         except BaseException:
             if hasattr(backend, "hub"):
                 backend.hub.close()
+            raise
+    if vision_locate:
+        # WS-109: 키가 없으면 MCP 를 열기 전에 끝낸다. 프로필 잠금 뒤에 본다 — --attach 로 붙을 serve 는 첫 serve 의 설정을
+        # 쓰므로 자기 키가 필요 없다(잠금 오류가 먼저 나가 붙기로 간다).
+        try:
+            backend.require_vision_key()
+        except BaseException:
+            await backend.close()
+            backend.hub.close()
             raise
     _announce_serve(mode, browser_mode, chrome_profile, keep_open, profile, recipes,
                     allow_private_network, block_loopback, server_id)

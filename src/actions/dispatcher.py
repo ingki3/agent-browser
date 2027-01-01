@@ -54,6 +54,7 @@ from actions.covered_click import (
     parse_judge,
     public_error_text,
 )
+from actions.found_point import CLICKING, FoundPoint, screen_changed
 from actions.healing import (
     FailurePhase,
     HealingCandidate,
@@ -8234,8 +8235,16 @@ class ActionDispatcher:
         # 프레임 안이면 최상위 페이지를 찍고 프레임 영역을 data 로 알린다.
         shot_page = self._top_page()
         extra: Dict[str, Any] = {}
+        from actions.page_image import CaptureRefused, capture_page, drop_image, offer_image
+
+        drop_image()
+        full_page = bool(params.get("full_page", False))
         try:
-            shot = await shot_page.screenshot(full_page=params.get("full_page", False))
+            # WS-109: CSS 픽셀 크기 — 일반 캡처의 이미지 픽셀이 곧 click(x, y) 좌표다. 민감 칸은 이 한 장 위에서 가린다.
+            # caret="initial": 기본값은 입력칸마다 style 을 고쳐 페이지 DOM 을 바꾼다.
+            shot = await capture_page(
+                self, shot_page, lambda: shot_page.screenshot(full_page=full_page, scale="css", caret="initial"),
+                full_page=full_page)
             if self.ctx.root_page is not None:
                 extra["captured"] = "root_page"
                 extra["frame_url"] = page.url
@@ -8244,6 +8253,8 @@ class ActionDispatcher:
                 except Exception:  # noqa: BLE001
                     box = None
                 extra["frame_bbox"] = box
+        except CaptureRefused as exc:
+            return self._capture_refused(action, exc)
         except Exception as exc:  # noqa: BLE001
             return self._result(
                 success=False,
@@ -8252,9 +8263,17 @@ class ActionDispatcher:
                 error_code=ErrorCode.SCREENSHOT_FAILED,
                 error_message=f"스크린샷 실패: {type(exc).__name__}",
             )
+        offer_image(shot)
         return self._result(
             success=True, action=action, retry_safe=True,
-            data={"bytes": len(shot), **extra},
+            data={"bytes": len(shot.png), **extra},
+        )
+
+    def _capture_refused(self, action: ActionType, exc: Exception) -> ActionResult:
+        """WS-109: 가림·좌표·크기를 확신할 수 없어 이미지를 주지 않는다(고정 문구 — 페이지 글자 없음)."""
+        return self._result(
+            success=False, action=action, retry_safe=True, error_code=ErrorCode.SCREENSHOT_FAILED,
+            error_message=f"스크린샷 이미지를 돌려주지 않았습니다: {exc}.",
         )
 
     async def _click_coordinates(
@@ -8289,9 +8308,10 @@ class ActionDispatcher:
                 reobserve_required=True,
             )
 
+        found = CLICKING.get()
         viewport = page.viewport_size or {}
         vw, vh = viewport.get("width", 0), viewport.get("height", 0)
-        if vw and vh and (x >= vw or y >= vh):
+        if found is None and vw and vh and (x >= vw or y >= vh):  # 찾은 좌표면 아래 화면 비교가 '바뀐 화면'으로 거부한다
             return self._result(
                 success=False,
                 action=action,
@@ -8306,6 +8326,12 @@ class ActionDispatcher:
             action, pin, await self._pin_mismatch_for(pin, params) if pin is not None else None)
         if refused is not None:
             return refused
+
+        # WS-109: 화면에서 찾은 좌표면 옮기기 전에, 그리고 옮긴 뒤 누르기 직전에 그때 그 화면인지 본다(그 밖의 좌표는 추가 왕복 0).
+        if found is not None:
+            refused = await self._found_point_refusal(action, found)
+            if refused is not None:
+                return refused
 
         before = await self._capture_state(page)
         button = params.get("button", "left")
@@ -8331,8 +8357,17 @@ class ActionDispatcher:
         stray: Optional[str] = None
         try:
             if pin is not None:
-                stray = await self._pinned_press(page, pin, button,
-                                                 before=lambda: self._manual_guard(action, params))
+                stray = await self._pinned_press(page, pin, button, before=self._press_guard(action, params, found))
+            elif found is not None:
+                guard = self._press_guard(action, params, found)
+                await self._manual_guard(action, params)
+                await page.mouse.move(x, y)
+                await page.evaluate(_SETTLE_FRAMES_JS)  # hover 가 화면에 반영된 뒤 비교한다
+                await guard()
+                await page.mouse.down(button=button)
+                await guard()
+                await page.mouse.up(button=button)
+                self._fence_disarm()
             elif self._manual_active():
                 # WS-64 R2 B1: mouse.click 과 같은 입력(이동·누름·뗌)을 단계마다 재판정 — 앞 단계 await 동안 목록 사이트로
                 # 바뀌면 다음 단계를 보내지 않는다(이미 누른 버튼은 떼지 않는다: 뗌도 목록 문서로 가는 입력).
@@ -8399,6 +8434,29 @@ class ActionDispatcher:
                 "silent": not post.satisfied,
             },
         )
+
+    async def _found_point_refusal(self, action: ActionType, found: FoundPoint) -> Optional[ActionResult]:
+        """WS-109: 화면에서 찾은 좌표의 주변·문서·스크롤이 찾을 때와 다르면(확인 실패 포함) 거부 결과. 발송 전에만 부른다."""
+        why = await screen_changed(self, found)
+        if why is None:
+            return None
+        return self._result(
+            success=False, action=action, retry_safe=True, error_code=ErrorCode.TOCTOU_MISMATCH, reobserve_required=True,
+            error_message=f"찾은 좌표의 화면이 그때와 달라 누르지 않았습니다({why}). 다시 관찰한 뒤 필요하면 다시 찾으세요.",
+        )
+
+    def _press_guard(self, action: ActionType, params: Dict[str, Any], found: Optional[FoundPoint]) -> Any:
+        """누름·뗌 바로 앞에서 차례로 부르는 관문. 찾은 좌표면 첫 번째(누름 앞)에서 화면을 마지막으로 비교한다."""
+        pending = [found] if found is not None else []
+
+        async def guard() -> None:
+            if pending:
+                refused = await self._fence_refusal(action) or await self._found_point_refusal(action, pending.pop())
+                if refused is not None:
+                    raise _ManualSiteRefused(refused)
+            await self._manual_guard(action, params)
+
+        return guard
 
     async def _pin_after_move(self, page: Any, pin: Any, params: Dict[str, Any]) -> Optional[str]:
         """R3 B1: 좌표로 마우스를 옮기고(hover 적용) 반영된 뒤 그 지점 노드가 승인 노드인가. 다르면 사유(누르지 않음)."""
@@ -8756,11 +8814,18 @@ class ActionDispatcher:
         import base64
 
         from contracts import thresholds
-        from vision import collect_candidates, render_som
+        from actions.page_image import CaptureRefused, drop_image, offer_image
+        from vision import collect_candidates
+        from vision.overlay import capture_som, ensure_viewport
 
+        drop_image()
         try:
+            await ensure_viewport(self.ctx.page)  # 후보 좌표·가림 자리·이미지가 같은 화면 크기를 보게 먼저 맞춘다
             candidates = await collect_candidates(self.ctx.page)
-            png = await render_som(self.ctx.page, candidates)
+            shot = await capture_som(self, self.ctx.page, candidates)
+            png = shot.png
+        except CaptureRefused as exc:
+            return self._capture_refused(action, exc)
         except Exception as exc:  # noqa: BLE001
             return self._result(
                 success=False,
@@ -8770,6 +8835,7 @@ class ActionDispatcher:
                 error_message=f"SoM 캡처 실패: {type(exc).__name__}",  # WS-87(B3): 첫 줄도 페이지가 던진 문구 — 스크린샷과 같게
             )
 
+        offer_image(shot)
         return self._result(
             success=True,
             action=action,

@@ -89,12 +89,16 @@ TABLES = {
     ("security/robots_signal.py", "_USER_REQUEST_NOTES"): (FREE, "WS-54 data.robots.user_request 고정 문장"
                                                                  "(키는 scope 어휘)"),
     ("vision/grounder.py", "GROUND_REASONING"): (NOT_OUT, "VLM 요청 설정"),
-    ("vision/overlay.py", "_INJECT_SCRIPT"): (NOT_OUT, "페이지 주입 JS 의 % 치환"),
-    ("vision/overlay.py", "_REMOVE_SCRIPT"): (NOT_OUT, "페이지 주입 JS 의 % 치환"),
+    ("vision/locate.py", "_INTEGER"): (NOT_OUT, "WS-109 OpenRouter 요청 본문(response_format 스키마)"),
+    ("vision/locate.py", "MATCH_FORMAT"): (NOT_OUT, "WS-109 OpenRouter 요청 본문(response_format 스키마)"),
 }
 
 #: 키 → (분류, 근거). (키, 파일) 은 같은 키의 파일별 예외.
 KEYS = {
+    ("why", "interface/server_find.py"): (NOT_OUT, "WS-109 찾기 한 번의 내부 상태 — 응답 칸은 reason(어휘)"),
+    ("model", "interface/server_find.py"): (FREE, "WS-109 data.model — 고정 모델 이름(면제 없음)"),
+    ("model", "vision/locate.py"): (NOT_OUT, "WS-109 OpenRouter 요청 본문"),
+    ("name", "vision/locate.py"): (NOT_OUT, "WS-109 OpenRouter 요청 본문(response_format 스키마 이름)"),
     # WS-73 browser_batch: 단계 args 를 계약 모델로 미리 검증할 때 넣는 자리표시 id(응답에 싣지 않음)
     ("element_id", "interface/server_batch.py"): (NOT_OUT, "server_batch._check_contract_args 검증용 자리표시(@e1)"),
     ("target_element_id", "interface/server_batch.py"): (NOT_OUT, "server_batch._check_contract_args 검증용 자리표시(@e1)"),

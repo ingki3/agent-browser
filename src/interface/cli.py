@@ -217,6 +217,16 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
 
+    serve.add_argument(
+        "--vision-locate",
+        action="store_true",
+        help=(
+            "화면에서 위치 찾기 도구(browser_find_on_screen, WS-109) 켜기 — 기본 끔. 에이전트가 이 도구를 부르면 현재 화면 이미지가 "
+            "OpenRouter 와 모델 제공사(anthropic/claude-haiku-5.5)로 전송된다(로그인된 화면의 개인정보 포함, 비밀번호·인증번호·"
+            "캡차·차단 화면은 전송하지 않음). OPENROUTER_API_KEY 필요. --attach 로 붙은 serve 는 먼저 뜬 serve 의 설정을 따른다."
+        ),
+    )
+
     # --- control / approve (WS-29: 사람 쪽 신호 통로) ---
     control = sub.add_parser("control", help="사람: 실행 중인 serve 의 조작권을 가져오거나 돌려줍니다.")
     control.add_argument("op", choices=["take", "release", "status"])
@@ -437,6 +447,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
                 **({"workspace": args.workspace} if getattr(args, "workspace", None) else {}),
                 manual_sites=_manual_store(args),
                 **({} if getattr(args, "locale", "ko-KR") == "ko-KR" else {"locale": args.locale}),
+                **({"vision_locate": True} if getattr(args, "vision_locate", False) else {}),
             )
         )
     except KeyboardInterrupt:
@@ -447,6 +458,9 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             from browser.serve_profile import profile_dir
             from interface.attach import AttachError, run_relay
 
+            if getattr(args, "vision_locate", False):
+                print("agent-browser serve: --vision-locate 는 먼저 뜬 serve 의 설정을 따릅니다(이 serve 의 지정은 쓰지 않음)",
+                      file=sys.stderr)
             try:
                 return run_relay(profile_dir(args.profile), getattr(args, "workspace", None))
             except AttachError as attach_exc:
@@ -462,6 +476,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     except SecretsPolicyError as exc:
         # WS-103 (#317): --secrets 입력 허용 출처 누락·충돌·형식 오류 — 서버를 열기 전(파일을 읽는 단계)이다. 문구에는
         # 파일 원문(값·출처)이 없고 고치는 법만 있다.
+        print(f"agent-browser serve: 오류: {exc}", file=sys.stderr)
+        return 2
+    except RuntimeError as exc:
+        if type(exc).__name__ != "VisionKeyMissing":  # 켜지 않은 serve 가 vision·httpx 를 불러오지 않게 이름으로 본다
+            raise
         print(f"agent-browser serve: 오류: {exc}", file=sys.stderr)
         return 2
     return 0

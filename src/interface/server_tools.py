@@ -70,6 +70,8 @@ class ToolsMixin:
             except WorkspaceNameError as exc:
                 return {"success": False, "error_code": ErrorCode.TAB_NOT_FOUND.value, "error_message": str(exc)}
             with self._call_scope(workspace):
+                if name == self.FIND_TOOL and self.vision_locate:  # WS-109: 켜졌을 때만 — 꺼져 있으면 모르는 도구
+                    return public_payload(await self._find_tool(arguments))  # 꼬리 정리도 이 도구의 시간 상한 안에서 기다린다
                 await self._retry_settled()
                 return public_payload(await self._server_tool_payload(name, arguments))
 
@@ -282,6 +284,9 @@ class ToolsMixin:
             else:
                 result = await self._call_tool(name, arguments, capture)
             if capture and capture["gen"] != self._pixel_gen:
+                from actions.page_image import drop_image
+
+                drop_image()  # WS-109: 확인 코드가 찍혔을 수 있는 캡처 — 이미지도 버린다
                 return self._pixels_refused(ActionType.TAKE_SCREENSHOT)
             action = action_from_tool(name)
             # WS-61 R4: 조작권·HITL·검증 거부 같은 조기 반환을 포함한 모든 결과 경로에서 pending 초기화·소비.
@@ -775,6 +780,11 @@ class ToolsMixin:
             manual = await self._manual_site_gate(action, params)
             if manual is not None:
                 return manual
+            if self.vision_locate:
+                # WS-109: 화면에서 찾은 좌표면 그 기록을 이 호출에 묶는다(다른 문서·잠긴 좌표는 여기서 거부).
+                stale = await self._found_point_enter(action, params)
+                if stale is not None:
+                    return stale
 
             # HITL 게이트: 고위험 액션은 모드에 따라 차단하거나 승인을 요구한다.
             self._pending_gate_basis = None
@@ -794,6 +804,7 @@ class ToolsMixin:
                 return await self._run_gated_action(name, arguments, action, params)
             finally:
                 self._gate_fence_end()
+                self._found_point_leave()
 
     async def _undeclared_refusal(self, name: str, arguments: Dict[str, Any],
                                   capture: Dict[str, Any]) -> Optional[ActionResult]:

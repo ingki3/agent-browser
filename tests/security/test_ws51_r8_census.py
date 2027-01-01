@@ -50,6 +50,18 @@ def _pu():
 
 #: (키, 속성) → (분류, 근거). (키, 속성, 파일) 은 같은 쌍의 파일별 예외.
 ATTRS = {
+    # WS-109 interface/server_find.py browser_find_on_screen
+    ("error_code", "value"): (CONTROL, "WS-109 REFUSALS·입력 검증의 ErrorCode 값"),
+    ("reason", "why"): (CONTROL, "WS-109 SendRefused.why — server_find.REFUSALS 키"),
+    ("epoch", "epoch"): (NOT_STR, "int"),
+    ("page", "_top_page()"): (NOT_OUT, "WS-109 찾기 한 번의 내부 상태(Page 객체)"),
+    ("frames", "frames"): (NOT_OUT, "WS-109 찾기 한 번의 내부 상태(frameId·loaderId)"),
+    ("why", "why"): (NOT_OUT, "WS-109 찾기 한 번의 내부 상태 — 응답 칸은 reason(어휘)"),
+    ("point", "point"): (NOT_OUT, "WS-109 찾기 한 번의 내부 상태(정수 둘)"),
+    ("found_risk", "risk"): (NOT_OUT, "WS-109 게이트 입력 ActionContext.found_risk"),
+    ("found_keyword", "keyword"): (NOT_OUT, "WS-109 게이트 입력 ActionContext.found_keyword"),
+    ("found_point", "find_id"): (NOT_OUT, "WS-109 승인 digest 근거 사본(상태 파일) — 응답 gate_basis 에는 없음"),
+    ("matched_keyword", "found_keyword"): (FREE, "WS-109 security/hitl.py gate_basis.matched_keyword — 위험 낱말표의 낱말"),
     # --- WS-64 직접 조작할 사이트
     ("changed", "ended"): (CONTROL, "interface/server_manual.py control_wait — security.manual_sites OUTCOMES"),
     ("message", "banner"): (NOT_OUT, "interface/server_display.py 안내 띠(사람 창 CDP 오버레이 — 응답 아님, WS-64)"),
@@ -145,6 +157,20 @@ ATTRS = {
     ("last_http_status", "status"): (NOT_STR, "int"),
     ("image_tokens", "SOM_IMAGE_TOKENS_PER_CAPTURE"): (NOT_STR, "int 상수"),
     ("disallowed", "disallowed"): (NOT_STR, "bool"),
+    # WS-109 interface/server_image.py image_meta — 이미지 블록 _meta 의 숫자·bool(글자 없음, JSON 글자 블록 밖)
+    ("full_page", "full_page"): (NOT_STR, "bool"),
+    ("image_width", "width"): (NOT_STR, "숫자"),
+    ("image_height", "height"): (NOT_STR, "숫자"),
+    ("scale", "scale"): (NOT_STR, "숫자"),
+    ("origin_x", "scroll_x"): (NOT_STR, "숫자"),
+    ("origin_y", "scroll_y"): (NOT_STR, "숫자"),
+    ("scroll_x", "scroll_x"): (NOT_STR, "숫자"),
+    ("scroll_y", "scroll_y"): (NOT_STR, "숫자"),
+    ("page_width", "page_width"): (NOT_STR, "숫자"),
+    ("page_height", "page_height"): (NOT_STR, "숫자"),
+    ("viewport_width", "viewport_width"): (NOT_STR, "숫자"),
+    ("viewport_height", "viewport_height"): (NOT_STR, "숫자"),
+    ("masked_fields", "masked"): (NOT_STR, "숫자"),
     ("requires_confirmation", "requires_confirmation"): (NOT_STR, "bool"),
     ("pid", "getpid()"): (NOT_STR, "int"),
     ("uid", "geteuid()"): (NOT_STR, "int"),
@@ -258,7 +284,7 @@ def _producer_values():
     from actions.healing import HealingStrategy
     from actions.pdf_document import FetchResult  # noqa: F401 — 생산자 존재
     from browser.challenge import ChallengeKind
-    from interface import youtube_search
+    from interface import server_find, youtube_search
     from security import egress
     from security.hitl import RiskLevel
 
@@ -281,6 +307,9 @@ def _producer_values():
                                                              "target_ambiguous", "approval_required", "action_failed",
                                                              "expect_mismatch", "fetch_failed", "not_pdf"},
         ("expires_at", "isoformat()"): {"2026-10-17T00:00:00+00:00"},
+        ("reason", "why"): set(server_find.REFUSALS),  # WS-109
+        ("error_code", "value"): {code.value for code, _ in server_find.REFUSALS.values()} | {
+            "E_FEATURE_NOT_IMPLEMENTED", "E_TIMEOUT"},  # WS-109
     }
 
 
