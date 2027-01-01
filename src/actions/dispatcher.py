@@ -2014,6 +2014,8 @@ class _SelectRefused(_TargetRefused):
 
 #: WS-80: 사후 확인이 '고른 option == 해석한 option' 을 확인했다(params 내부 키 — 기대 상태 충족, 이미 고른 값 재선택 포함).
 _SELECT_CONFIRMED_KEY = "_select_confirmed"
+#: WS-111 (#283): 이미 선택돼 있던 활성 선택지를 순번으로 다시 골랐다(params 내부 키 — 해석 결과, 끝난 뒤 확인할 근거).
+_SELECT_AGAIN_KEY = "_select_again"
 
 
 class _HiddenRefused(_TargetRefused):
@@ -4857,6 +4859,12 @@ class ActionDispatcher:
         # WS-80: select_option 의 사후 확인(고른 option == 해석한 option)은 기대 상태 충족이다 — 이미 고른 값을 다시 골라
         # 페이지가 바뀌지 않아도 성공(재시도하지 않는다).
         confirmed = bool(params.pop(_SELECT_CONFIRMED_KEY, False))
+        again = params.pop(_SELECT_AGAIN_KEY, None)
+        if again is not None:
+            kept = await self._select_again_kept(handle, again, post.satisfied)
+            if kept is False:
+                return self._select_mismatch(action, healed_flag)
+            confirmed = confirmed or kept is True
         # WS-81: 짝 라벨 check_box 의 격리 world 확인(기대값이면 성공 — 이미 그 상태 포함, 다르면 재시도 없이 실패)과
         # click 의 전후 변화(토글 효과 — 성공 + data.hidden_control).
         hidden_ok = params.pop(_HIDDEN_CONFIRMED_KEY, None)
@@ -4908,6 +4916,28 @@ class ActionDispatcher:
             )
 
         return await self._retry_unsatisfied(action, handle, params, healed_flag, before, post)
+
+    async def _select_again_kept(self, handle: ElementHandle, again: Dict[str, Any], changed: bool) -> Optional[bool]:
+        """WS-111 (#283): 이미 선택된 순번을 다시 고른 뒤(정착 뒤 한 번) 그 선택이 그대로인가 — True 그대로, False 다른
+        선택으로 바뀜(다시 보내지 않는다), None 모름(문서·대상 바뀜·판독 실패 — 기존 사후조건 판정).
+
+        changed(기존 신호로 이미 성공)면 그 순번이 계속 선택돼 있는 한(값·라벨만 바뀜) 기존 판정에 맡긴다."""
+        from perception.select_options import CONFIRM_FN
+
+        check = await self._select_eval(CONFIRM_FN, again, handle, self._locator_for(handle), False)
+        if not isinstance(check, dict):
+            return None
+        if check.get("verdict") == "match":
+            return True
+        return None if changed and check.get("kept") else False
+
+    def _select_mismatch(self, action: ActionType, healed: bool = False) -> ActionResult:
+        """고른 선택지가 해석한 선택지가 아님(WS-80) — 재관찰."""
+        from perception.select_options import MISMATCH_MESSAGE
+
+        return self._result(
+            success=False, action=action, retry_safe=True, error_code=ErrorCode.TOCTOU_MISMATCH,
+            error_message=MISMATCH_MESSAGE, reobserve_required=True, healed=healed)
 
     async def _send_element_event(
         self, action: ActionType, handle: ElementHandle, params: Dict[str, Any], healed_flag: bool
@@ -7284,9 +7314,7 @@ class ActionDispatcher:
                     "index": int(resolved["index"]), "value": resolved.get("value"), "label": resolved.get("label")},
                     handle, target, fixed)
                 if isinstance(check, dict) and check.get("verdict") == "differ":
-                    raise _SelectRefused(self._result(
-                        success=False, action=action, retry_safe=True, error_code=ErrorCode.TOCTOU_MISMATCH,
-                        error_message=so.MISMATCH_MESSAGE, reobserve_required=True))
+                    raise _SelectRefused(self._select_mismatch(action))
                 if isinstance(check, dict) and check.get("verdict") == "match":
                     params[_SELECT_CONFIRMED_KEY] = True
             elif params.get("value") is not None:
@@ -7295,6 +7323,8 @@ class ActionDispatcher:
                 await target.select_option(
                     index=params.get("index", 0), timeout=5000, **fk
                 )
+                if resolved is not None and resolved.get("already") is True:
+                    params[_SELECT_AGAIN_KEY] = resolved
             sent()
 
         elif action is ActionType.CHECK_BOX:
