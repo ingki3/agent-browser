@@ -38,7 +38,7 @@ def site():
         def do_GET(self):  # noqa: N802
             status, body = 200, NORMAL
             if self.path.startswith("/blocked"):
-                status, body = 403, BLOCK
+                status, body = 403, BLOCK + ("<button id=pay-button>결제하기</button>" if "pay" in self.path else "")
             elif self.path.startswith("/naver"):
                 body = NAVER
             elif self.path.startswith("/captcha"):
@@ -162,8 +162,9 @@ async def test_non_target_actions_have_no_challenge_key(site):
 @requires_chromium
 async def test_hitl_blocked_result_has_no_challenge_key(site):
     async with BrowserMCPServer(mode=ExecutionMode.UNATTENDED) as server:
-        await _nav(server, site + "/blocked")
+        nav = await _nav(server, site + "/blocked-pay")  # 대상이 있는 차단 화면(0개면 승인 없이 끝난다 — WS-111 #338)
         r = await server.call_tool(tool_name(ActionType.CLICK), {"selector": "#pay-button"})
+    assert nav.data["challenge"] is not None
     assert r.success is False
     assert r.error_code is ErrorCode.HITL_UNATTENDED_BLOCKED
     assert "challenge" not in r.data and "last_http_status" not in r.data
