@@ -768,7 +768,9 @@ class ToolsMixin:
                 refused = self._control_refusal(action, params)
                 if refused is not None:
                     return refused
-            self._observation_state()
+            seen = self._observation_state()
+            if action is ActionType.EXTRACT and seen is not None:
+                self._call_state()["extract_seen"] = (seen, seen.moves)  # WS-110 F: 실행 전 문서(왕복 없음)
             # WS-105: 이 작업 공간의 dispatch 순번(관찰 뒤 다른 호출이 있었는지)과 공개 id 검사 — 검증·별칭 정규화 뒤, manual·
             # HITL 앞(같은 해석 뷰). 최외곽 외부 호출만 검사한다(batch·재생·치유는 내부 문맥).
             self._public_tick(action)
@@ -873,6 +875,20 @@ class ToolsMixin:
             data=data,
         )
 
+    #: WS-110 D (#279): 계약에 없는 wait_for(condition="text") 의 고정 안내 — 입력값을 되돌려 싣지 않는다.
+    _TEXT_CONDITION_MESSAGE = ('입력 검증 실패: condition="selector", selector="text=…"를 쓰세요. '
+                               "사라짐 대기는 지원하지 않습니다.")
+
+    @staticmethod
+    def _text_condition_only(exc: Exception) -> bool:
+        """wait_for 검증 오류가 condition="text" 하나뿐인가 — 다른 값·복합 오류는 기존 문구 그대로."""
+        from pydantic import ValidationError
+
+        if not isinstance(exc, ValidationError) or exc.error_count() != 1:
+            return False
+        error = exc.errors()[0]
+        return error["type"] == "literal_error" and error["loc"] == ("condition",) and error["input"] == "text"
+
     def _validated_params(self, action: ActionType, params: Dict[str, Any]) -> Any:
         """계약 입력 검증 + 디스패처 키 정규화. 반환: 검증된 params(dict) 또는 실패 ActionResult."""
         # 입력 검증: 계약 모델로 파싱해 잘못된 인자를 조기 차단한다.
@@ -895,6 +911,8 @@ class ToolsMixin:
                 validated = model(**params)
                 params = validated.model_dump(exclude_none=True)
             except Exception as exc:  # noqa: BLE001 - Pydantic ValidationError 등
+                if action is ActionType.WAIT_FOR and self._text_condition_only(exc):
+                    return self._error_result(action, ErrorCode.FEATURE_NOT_IMPLEMENTED, self._TEXT_CONDITION_MESSAGE)
                 return self._error_result(
                     action,
                     ErrorCode.ELEMENT_NOT_FOUND
@@ -1081,7 +1099,10 @@ class ToolsMixin:
                 result = retried  # original pre-snapshot + final result form one recipe boundary
         if self._recipes is not None and not retry_boundary:
             # WS-38: 성공 + 사후 확인 통과만 궤적에(승인 재생·실패·치유는 끊음), 관찰에는 후보.
-            if action is ActionType.NAVIGATE and result.data.get("challenge") is not None:
+            from browser.challenge import challenge_unchecked
+
+            if action is ActionType.NAVIGATE and (result.data.get("challenge") is not None
+                                                  or challenge_unchecked(result.data)):
                 self._recipes.reset("navigation_blocked")
             elif result.data.get("tab_closed") is not None or result.data.get("tabs_changed"):
                 # WS-83: 효과가 이 탭 밖(닫힘·opener 관계 탭 이동)이라 재생 사후 확인이 볼 수 없다 — 궤적을 끊는다.
@@ -1186,6 +1207,25 @@ class ToolsMixin:
         elif via is not None:
             self._attach_via_outcome(via, result)
 
+    def _received_document_hint(self, action: ActionType, result: ActionResult, owner: Dict[str, Any]) -> None:
+        """WS-110 A (#311): 1단계 시간 초과인데 이 이동의 문서 응답은 받았고 아직 그 문서면 안내 문구만 바꾼다(동기).
+
+        기본 안내 그대로일 때만 — 차단·인계·egress·다른 원인의 안내가 있거나 차단 확인이 끝나지 않았으면 건드리지 않는다.
+        """
+        receipt = owner.get("receipt")
+        if receipt is None or action is not ActionType.NAVIGATE or result.success:
+            return
+        from actions.nav_failure import DOCUMENT_RECEIVED_HINT, NAV_FAILURE_HINTS
+
+        data = result.data
+        if (result.error_code is not ErrorCode.NAVIGATE_TIMEOUT or data.get("nav_failure") != {"kind": "timeout"}
+                or data.get("hint") != NAV_FAILURE_HINTS["timeout"] or data.get("challenge") is not None
+                or any(key in data for key in ("egress", "document", "handoff", "page_not_found"))
+                or self._call_state().get("challenge_unchecked") or self._call_top_page() is not receipt.page):
+            return
+        if receipt.holds():
+            data["hint"] = DOCUMENT_RECEIVED_HINT
+
     def _public_final(self, action: Optional[ActionType], result: ActionResult, owner: Dict[str, Any]) -> ActionResult:
         """WS-98 (#257·#259): public return 직전 **동기** 최종 판정(이 뒤로 await 없음) + 미룬 레시피 기록 확정.
 
@@ -1215,6 +1255,7 @@ class ToolsMixin:
                     checked = self._attach_nav_failure(action, {"url": nav[0]}, checked)
                     self._reattach_outcome(owner, checked)
                 result = checked
+        self._received_document_hint(action, result, owner)
         post = owner.pop("recipe_post", None)
         if post is not None:
             recipes, slot, keys_at_post = post

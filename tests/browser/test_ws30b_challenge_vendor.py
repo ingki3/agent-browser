@@ -2,7 +2,7 @@
 
 비교 시험: 로컬 목업 "보안 확인을 완료해 주세요" 가 `vendor:"naver"` 로 판정돼 에이전트가
 사용자에게 "네이버 캡차" 라고 전했다. 사이트 고유 문구(네이버)는 **페이지 도메인이 그 벤더일
-때만** vendor 를 채우고, 아니면 `generic`. kind·reason 은 그대로.
+때만** vendor 를 채우고, 아니면 `generic`. kind 는 그대로, 이유의 사이트 이름도 같은 기준(WS-110 E).
 
 Cloudflare·Akamai 문구는 사이트가 아니라 앞단(CDN) 벤더의 화면이라 어느 도메인에서나 나온다
 (G마켓의 Cloudflare 화면 실측) — 도메인 확인 대상이 아니다.
@@ -43,7 +43,9 @@ def test_naver_phrase_vendor_depends_on_domain(url, vendor):
         got = classify("t", text, len(text), "", None, url=url)
         assert got.kind is kind
         assert got.vendor == vendor, (url, text)
-        assert got.reason in ("네이버 보안 확인 화면", "네이버 접속 일시 제한"), "reason 유지"
+        # WS-110 E: 이유도 vendor 와 같은 기준 — 그 사이트 밖에서는 사이트 이름을 쓰지 않는다.
+        plain = "보안 확인 화면" if kind is ChallengeKind.CAPTCHA else "접속 일시 제한"
+        assert got.reason == ("네이버 " + plain if vendor == "naver" else plain), (url, text)
 
 
 def test_cdn_vendor_phrases_are_domain_independent():
@@ -80,12 +82,12 @@ async def test_detect_uses_page_url(html):
     assert on_naver.vendor == "naver"
     assert local.vendor == "generic"
     assert on_naver.kind is local.kind is not ChallengeKind.NONE
-    assert on_naver.reason == local.reason
+    assert on_naver.reason == "네이버 " + local.reason  # WS-110 E: 사이트 이름은 그 도메인에서만
 
 
 @requires_chromium
 async def test_mcp_path_vendor_by_domain():
-    """MCP 경로(_attach_challenge): 네이버 주소면 naver, 로컬 목업이면 generic — kind·reason 같다."""
+    """MCP 경로(_attach_challenge): 네이버 주소면 naver, 로컬 목업이면 generic — kind 는 같고 이유의 사이트 이름만 다르다(WS-110 E)."""
     from contracts import ActionType
     from interface.mcp_server import BrowserMCPServer, tool_name
 
@@ -103,4 +105,4 @@ async def test_mcp_path_vendor_by_domain():
     assert naver.data["challenge"]["vendor"] == "naver"
     assert local.data["challenge"]["vendor"] == "generic"
     assert naver.data["challenge"]["kind"] == local.data["challenge"]["kind"] == "captcha"
-    assert naver.data["challenge"]["reason"] == local.data["challenge"]["reason"]
+    assert naver.data["challenge"]["reason"] == "네이버 " + local.data["challenge"]["reason"] == "네이버 보안 확인 화면"

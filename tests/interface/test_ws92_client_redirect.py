@@ -301,7 +301,7 @@ async def test_client_hop_to_challenge_page_is_success_with_challenge_signal(sit
     r, _ = await _serve(site + "/to_naver")
     _assert_partial(r, 2)
     assert r.data["url"] == site + "/naver"
-    assert r.data["challenge"] == {"kind": "captcha", "vendor": "generic", "reason": "네이버 보안 확인 화면"}
+    assert r.data["challenge"] == {"kind": "captcha", "vendor": "generic", "reason": "보안 확인 화면"}
 
 
 # -- 3. 실패 유지 ---------------------------------------------------------------------------------------

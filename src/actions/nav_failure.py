@@ -59,6 +59,10 @@ LOAD_STATE_TIMED_OUT_HINT = ("네트워크 요청이 계속돼 {requested} 까�
 DOCUMENT_CHANGED_HINT = ("이동 중 다른 문서로 바뀜 — 처음 열린 문서가 {requested} 전에 다른 문서로 넘어갔습니다"
                          "(리다이렉트·스크립트 이동). observe_page 로 지금 페이지를 확인하세요.")
 
+#: 1단계(domcontentloaded) 시간 초과인데 이 이동의 문서 응답은 받았다(WS-110 A, #311) — 읽힌다고 보장하지 않는다.
+DOCUMENT_RECEIVED_HINT = ("문서 응답 수신, 내용 준비 미확인 — browser_extract/browser_observe_page로 확인하거나 "
+                          "wait_until=\"commit\"으로 다시 여세요.")
+
 
 def _net_error_kind(net_error: str) -> str:
     if net_error in _EXACT_KINDS:

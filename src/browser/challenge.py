@@ -54,6 +54,14 @@ class Challenge:
 
 NO_CHALLENGE = Challenge()
 
+#: WS-110 C (#260): navigate 마감 안에 차단 확인을 마치지 못한 성공의 고정 안내.
+UNCHECKED_HINT = "차단 확인 미완료 — 재관찰 전 진행 금지"
+
+
+def challenge_unchecked(data: Any) -> bool:
+    """이 응답(data)이 차단 확인을 마치지 못했는가 — challenge=None 이어도 '정상 화면'으로 기록하지 않는다."""
+    return isinstance(data, dict) and UNCHECKED_HINT in str(data.get("hint") or "")
+
 #: 보이는 요소만 센다. 값·쿠키는 읽지 않는다(텍스트·제목·요소 존재만 — 예외: Bing 검색칸 값, WS-93 R1).
 _PROBE_JS = r"""
 () => {
@@ -140,6 +148,19 @@ def _vendor_for(vendor: str, url: Optional[str]) -> str:
     return vendor if vendor_domain_matches(vendor, url) else "generic"
 
 
+#: WS-110 E (#283-①): 사이트 고유 문구를 그 사이트 밖에서 만났을 때의 이유 — 사이트 이름을 쓰지 않는다(vendor 와 같은 기준).
+_GENERIC_REASONS = {
+    ChallengeKind.CAPTCHA: "보안 확인 화면",
+    ChallengeKind.BLOCKED: "접속 일시 제한",
+}
+
+
+def _phrase_challenge(kind: ChallengeKind, vendor: str, reason: str, url: Optional[str]) -> Challenge:
+    """단일 문구 규칙의 판정 — 사이트 고유 vendor 가 이 주소에서 generic 이면 이유도 일반 문구로(kind 는 그대로)."""
+    shown = _vendor_for(vendor, url)
+    return Challenge(kind, _GENERIC_REASONS[kind] if shown == "generic" else reason, shown)
+
+
 def _flat(s: str) -> str:
     return " ".join(s.lower().split())
 
@@ -185,7 +206,7 @@ def classify(title: str, text: str, length: int, widget: str,
     hay = f"{title}\n{text}".lower()
     for phrase, vendor, reason in _CAPTCHA_PHRASES:
         if phrase in hay:
-            return Challenge(ChallengeKind.CAPTCHA, reason, _vendor_for(vendor, url))
+            return _phrase_challenge(ChallengeKind.CAPTCHA, vendor, reason, url)
     if length <= SHORT_BODY_CHARS and serp is not True:
         flat = " ".join(hay.split())  # NBSP·줄바꿈 정규화(이 규칙만)
         for pair, vendor, reason in _PAIR_CAPTCHA_PHRASES:
@@ -194,7 +215,7 @@ def classify(title: str, text: str, length: int, widget: str,
                 return Challenge(ChallengeKind.CAPTCHA, reason, vendor)
     for phrase, vendor, reason in _BLOCKED_PHRASES:
         if phrase in hay:
-            return Challenge(ChallengeKind.BLOCKED, reason, _vendor_for(vendor, url))
+            return _phrase_challenge(ChallengeKind.BLOCKED, vendor, reason, url)
     if "access denied" in hay and ("edgesuite" in hay or "reference #" in hay):
         return Challenge(ChallengeKind.BLOCKED, "Akamai 접근 거부(Access Denied)", "akamai")
     if last_status in BLOCK_STATUSES and length < SHORT_BODY_CHARS:
