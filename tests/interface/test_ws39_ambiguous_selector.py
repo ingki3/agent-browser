@@ -6,7 +6,7 @@
 
 * 후보가 모두 저위험이면: 클릭 0회, 승인 증표 없음, E_ELEMENT_NOT_FOUND + data.ambiguous_target.
 * 후보 중 하나라도 기존 판정(assess_risk)이 HIGH 면: 기존 승인 경로(E_HITL_UNATTENDED_BLOCKED).
-* 다른 판정 불가(0개·selector 해석 실패)는 그대로.
+* 0개·문법 오류는 누를 대상이 없어 승인 없이 끝난다(WS-111 #338). 50개 초과는 그대로 판정 불가.
 
 실제 BrowserMCPServer(헤드리스 Chromium) + 요청을 기록하는 로컬 HTTP 서버만 쓴다. '눌렸나' 는 서버
 요청 기록(/clicked?…)과 DOM 으로 본다 — 결과의 자기 보고를 믿지 않는다.
@@ -281,12 +281,13 @@ async def test_other_unresolved_reasons_unchanged(site, tmp_path):
         await _settle(server)
         approvals = dict(server.hub.approvals)
     assert hits == []
-    for r in (none, bad, many):
-        assert r.error_code is ErrorCode.HITL_UNATTENDED_BLOCKED, (r.error_code, r.error_message)
-        assert "ambiguous_target" not in r.data
-        assert r.data["approval"]["approval_id"] in approvals
-    assert "0개 요소에 맞음" in (none.error_message or "")
-    assert "selector 해석 실패" in (bad.error_message or "")
+    for r in (none, bad):  # WS-111 (#338): 누를 대상이 없다 — 승인 증표 없이 재관찰
+        assert r.error_code is ErrorCode.ELEMENT_NOT_FOUND and r.reobserve_required, (r.error_code, r.error_message)
+        assert "ambiguous_target" not in r.data and "approval" not in r.data
+    assert none.data["match_count"] == 0 and "문법 오류" in (bad.error_message or "")
+    assert many.error_code is ErrorCode.HITL_UNATTENDED_BLOCKED, (many.error_code, many.error_message)
+    assert "ambiguous_target" not in many.data
+    assert list(approvals) == [many.data["approval"]["approval_id"]]
     assert "51개 요소에 맞음" in (many.error_message or "")
 
 

@@ -475,11 +475,10 @@ class HitlMixin:
         """승인 증표 id → 발급(승인 요청) 때 잡은 대상 노드(WS-56 R1 B1). 서버 메모리, 지연 생성."""
         return self.__dict__.setdefault("_approval_pin_book", {})
 
-    async def _pin_for_token(self, approval_id: str, params: Dict[str, Any]) -> None:
-        """증표 발급 때 대상 노드를 잡아 둔다. 못 잡으면 장부에 없음 → 사용 때 대상 바뀜으로 거부(fail-closed)."""
+    async def _pin_for_token(self, approval_id: str, pinned: Any) -> None:
+        """증표 발급 때 잡은 대상 노드를 적어 둔다. 못 잡았으면 장부에 없음 → 사용 때 대상 바뀜으로 거부(fail-closed)."""
         from interface.server_elicit import _release
 
-        pinned = await self._pin_approval_target(params)
         if not pinned:
             return
         book = self._approval_pins()
@@ -502,6 +501,9 @@ class HitlMixin:
         gate_ctx = self._gate_context(action, target)
         decision = self._hitl.evaluate(gate_ctx)
         if decision.allowed:
+            moved = self._selector_moved()
+            if moved is not None:
+                return moved  # WS-111: 문서가 바뀌는 중에 0개를 봤다 — 그 뒤 나타난 노드는 판정한 적이 없다
             if approval_id:
                 refused = self._found_point_retry(action, str(approval_id))  # WS-109: 증표가 다른 찾기의 것이면 저위험이어도 거부
                 if refused is not None:
@@ -581,9 +583,22 @@ class HitlMixin:
         """실행 직전 입력 노드가 게이트가 판정한 노드가 아닐 때(판정 때 없음·같은 css 복제·치유) 그 대상을 같은 판정으로
         다시 본다(페이지·격리 판독, 판정 노드를 다시 적음). 허용이면 True — 아니면 디스패처가 실행하지 않는다."""
         target = await self._gate_target(action, params)
-        if isinstance(target, ActionResult):
+        if isinstance(target, ActionResult) or self._selector_moved() is not None:
             return False
         return bool(self._hitl.evaluate(self._gate_context(action, target)).allowed)
+
+    def _selector_ended(self, read: Any) -> Optional[ActionResult]:
+        """WS-111 (#338): selector 판독이 '누를 대상 없음'(0개·문법 오류)이면 그 결과 — 게이트는 허용·승인 요청·증표 소비보다
+        먼저 이 호출을 끝낸다. 문서가 바뀌는 중에 본 0 은 이 호출에 적어 두고(_selector_moved) 기존 판정으로 보낸다."""
+        if not isinstance(read, dict):
+            return None
+        if isinstance(read.get("moved"), ActionResult):
+            self._call_state()["selector_moved"] = read["moved"]
+        absent = read.get("absent")
+        return absent if isinstance(absent, ActionResult) else None
+
+    def _selector_moved(self) -> Optional[ActionResult]:
+        return self._call_state().get("selector_moved")
 
     async def _enter_recheck(self, action: ActionType, params: Dict[str, Any]) -> bool:
         """WS-88 (#248 B4): 입력 뒤 Enter 직전 같은 칸을 같은 판정(페이지·격리 world, 판정 노드를 다시 적음)으로 다시 본다. 위험
@@ -614,7 +629,7 @@ class HitlMixin:
 
     async def _gate_target(self, action: ActionType, params: Dict[str, Any]) -> Any:
         """게이트가 판정할 대상 해석. 반환: (이름, selector, 폼 제출, 판정 불가 사유, 문맥 신호,
-        근거 부가정보, 통과해도 근거를 싣는가) 튜플 또는 모호한 selector 거부 ActionResult(WS-39)."""
+        근거 부가정보, 통과해도 근거를 싣는가) 튜플 또는 모호한 selector(WS-39)·누를 대상 없음(WS-111) 거부 ActionResult."""
         element_name = ""
         element_id = params.get("element_id")
         if element_id and self._engine is not None:
@@ -647,11 +662,14 @@ class HitlMixin:
                 self._note_gate_node(("element_id", str(element_id)), iso, "info" in target)
         elif action is ActionType.CLICK and selector:
             # WS-30 추가 A: selector 문자열이 아니라 페이지에서 읽은 대상 이름으로 판정한다.
-            # 0개·여러 개·읽기 실패면 판정 불가 → 고위험(fail-closed).
+            # 여러 개·읽기 실패면 판정 불가 → 고위험(fail-closed). 0개·문법 오류는 누를 대상이 없어 여기서 끝난다(WS-111).
             if dispatcher is None:
                 unresolved = "selector 대상을 읽을 수 없음"
             else:
                 target = await dispatcher.describe_selector_target(selector)
+                ended = self._selector_ended(target)
+                if ended is not None:
+                    return ended
                 element_name = str(target.get("name") or "")
                 unresolved = str(target.get("unresolved") or "")
                 signals = _signals_of(target.get("info"))
@@ -661,6 +679,9 @@ class HitlMixin:
                 iso = None
                 if not unresolved and "info" in target:
                     iso = await self._isolated_read("isolated_selector_info_for_gate", selector)
+                    ended = self._selector_ended(iso)
+                    if ended is not None:
+                        return ended
                     element_name, signals, unresolved = self._combine_isolated(element_name, target.get("info"), iso)
                 self._note_gate_node(("selector", str(selector)), iso, iso is not None)
         elif action is ActionType.CLICK and params.get("x") is not None:
@@ -684,8 +705,10 @@ class HitlMixin:
                                                                     element_id)
             elif action is ActionType.CLICK and selector:
                 # R1 (검증 B1): selector 로 해석한 1개 대상(모호함 검사 뒤)도 같은 짝 판독·필드 신호(네이티브 일관성).
-                signals = signals + await self._proxy_field_signals(action, params,
-                                                                    "describe_proxy_selector_for_gate", selector)
+                field = await self._proxy_field_signals(action, params, "describe_proxy_selector_for_gate", selector)
+                if isinstance(field, ActionResult):
+                    return field
+                signals = signals + field
         return element_name, selector, submits_form, unresolved, signals, basis_extra, report_basis
 
     async def _page_and_isolated(self, page_read: Any, reader_name: str, *args: Any) -> tuple:
@@ -730,13 +753,17 @@ class HitlMixin:
         return name, page_signals, ""
 
     async def _proxy_field_signals(self, action: ActionType, params: Dict[str, Any], reader_name: str,
-                                   target: Any) -> tuple:
+                                   target: Any) -> Any:
         """WS-84 (#224): 구조로 증명된 대리 위젯이면 숨긴 select 의 필드 라벨(예: '결제수단')을 판정 신호로 더한다 — 대리
         위젯의 이름은 현재 값('카드')이라 그것만 보면 결제 위젯이 LOW 로 통과한다(리뷰 F4). select_option 이면 고르려는
         값도 더한다. 강화만(더하기) — 짝 미증명·못 읽음은 기준 그대로. R1: 대상은 element_id 또는 selector(판독기 이름으로 고름),
-        위젯 안쪽 요소·그 위젯이 소유한 listbox 항목도 그 위젯으로 귀속(판독기 쪽 pxOwner)."""
+        위젯 안쪽 요소·그 위젯이 소유한 listbox 항목도 그 위젯으로 귀속(판독기 쪽 pxOwner). 그사이 대상이 0개가 됐으면
+        누를 대상 없음 ActionResult(WS-111)."""
         reader = getattr(self._dispatcher, reader_name, None)
         proxy = await _isolated(reader, target)
+        ended = self._selector_ended(proxy)
+        if ended is not None:
+            return ended
         field = proxy.get("field") if proxy else None
         if not isinstance(field, str) or not field:
             return ()
@@ -802,7 +829,7 @@ class HitlMixin:
                                 selector: str) -> Any:
         """승인 증표 사용 또는 새 증표 발급(사람이 볼 창이 있을 때만).
 
-        반환: None = 증표로 통과, ActionResult = 대상이 승인 때와 달라 거부,
+        반환: None = 증표로 통과, ActionResult = 대상이 승인 때와 달라 거부·누를 대상 없음(WS-111),
         (발급한 증표, data.approval, 거부된 증표 사유 또는 None) = 차단 결과에 싣는다.
         """
         components = self._approval_components(action, params, self._found_point_basis(decision.basis))
@@ -816,12 +843,15 @@ class HitlMixin:
             if isinstance(passed, ActionResult):
                 return passed
             rejected = passed
+        pinned = await self._pin_approval_target(params)
+        if isinstance(pinned, ActionResult):
+            return pinned  # WS-111: 노드를 잡으려는 지금 0개 — 증표를 발급하지 않는다
         ap = self.hub.issue_approval(components, {
             "target": self._found_point_label() or element_name or selector,
             "reason": decision.reason,
             "domain": self._current_domain(),
         })
-        await self._pin_for_token(ap.approval_id, params)
+        await self._pin_for_token(ap.approval_id, pinned)
         # NB-7: action_digest 는 싣지 않는다 — 사람 CLI 가 상태 파일에서 읽는다.
         approval = {
             "approval_id": ap.approval_id,

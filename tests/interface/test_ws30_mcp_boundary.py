@@ -158,7 +158,8 @@ async def test_click_selector_ambiguous_or_missing_fails_closed(site):
         none = await _call(server, ActionType.CLICK, {"selector": "#nope"})
         out = await server._dispatcher.ctx.page.text_content("#out")  # noqa: SLF001
     assert many.error_code is ErrorCode.HITL_UNATTENDED_BLOCKED
-    assert none.error_code is ErrorCode.HITL_UNATTENDED_BLOCKED
+    # WS-111 (#338): 0개는 누를 대상이 없다 — 승인 요청 없이 재관찰.
+    assert none.error_code is ErrorCode.ELEMENT_NOT_FOUND and none.reobserve_required
     assert out == "대기"
 
 
