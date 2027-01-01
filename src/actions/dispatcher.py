@@ -589,6 +589,10 @@ class _EnterWatch(_NavWatch):
     def remaining(self) -> float:
         return 0.0 if self.deadline is None else max(0.0, self.deadline - time.monotonic())
 
+    def leaving(self) -> bool:
+        """WS-111: 그 Enter 로 시작된 문서 요청이 아직 미결인가(동기)."""
+        return self.started and not (self.failed or self.committed or self.aborted)
+
     def document(self) -> str:
         return "navigated" if self.committed else ("navigating" if self.started else "same")
 
@@ -603,6 +607,154 @@ class _EnterWatch(_NavWatch):
                 await asyncio.wait_for(self._changed.wait(), timeout=left)
             except asyncio.TimeoutError:
                 return
+
+
+#: WS-111 (#258): 개행 입력 뒤 칸·문서 판독 상한(초) — 칸이 떠난 문서에 있었으면 Locator 기본 대기(30초)를 쓰지 않는다.
+_NEWLINE_READ_S = 1.0
+
+
+def _has_newline(params: Dict[str, Any]) -> bool:
+    text = params.get("text")
+    return isinstance(text, str) and ("\n" in text or "\r" in text)
+
+
+def _newline_body(params: Dict[str, Any]) -> Optional[str]:
+    """WS-111 (#258): 본문 뒤 마지막에 줄바꿈(LF·CR)이 정확히 1개인 입력의 본문. 그 밖(중간·반복·CRLF·press_enter 병용·
+    줄바꿈만)은 None — 기존 판정."""
+    text = params.get("text")
+    if not isinstance(text, str) or params.get("press_enter") or len(text) < 2 or text[-1] not in "\r\n":
+        return None
+    body = text[:-1]
+    return None if "\n" in body or "\r" in body else body
+
+
+class _NewlineWatch(_EnterWatch):
+    """WS-111 (#258): 한 줄 칸에 친 본문 끝 줄바꿈(Enter) — 그 키 직전에 붙여 그 칸의 프레임·최상위의 문서 이동을 적는다.
+
+    _EnterWatch 의 기록(기존 판정용)은 그대로 두고, 프레임별 미결 요청(open)·도착한 문서(landings: 응답을 받은 뒤의
+    커밋)·마지막 이동이 문서를 만들지 못함(bad: 204·다운로드·중단·실패)을 따로 적는다. 해시·pushState 는 요청·응답이 없어
+    도착이 아니다. claim: 이 기록으로 낸 새 성공의 근거("moved"·"kept") — 반환 직전 동기로 다시 본다."""
+
+    def __init__(self, page: Any, frame: Any, ident: Any, body: str, adopted: bool) -> None:
+        main = getattr(page, "main_frame", None)
+        self.frames: List[Any] = [main] + ([frame] if frame is not None and frame is not main else [])
+        self.ident = ident
+        self.body = body
+        #: 기존 경로도 이 Enter 를 _EnterWatch 로 들었는가(아니면 새 판정이 없을 때 기존처럼 듣지 않은 것으로 되돌린다).
+        self.adopted = adopted
+        self.sent_at: Optional[float] = None
+        self.seen = 0
+        self.turn = 0
+        self.open: Dict[int, Any] = {}
+        self.codes: Dict[int, Optional[int]] = {}
+        self.landings: List[int] = []
+        self.http: Optional[int] = None
+        self.bad = False
+        self.ready = False
+        self.claim = ""
+        self.expect: Tuple[Any, bool] = (None, False)
+        super().__init__(page)
+
+    def _place(self, frame: Any) -> Optional[int]:
+        return next((i for i, f in enumerate(self.frames) if f is not None and f == frame), None)
+
+    def _bump(self) -> None:
+        self.turn += 1
+        self._changed.set()
+
+    def _holder(self, request: Any) -> Optional[int]:
+        return next((i for i, r in self.open.items() if r is request), None)
+
+    def _on_request(self, request: Any) -> None:
+        try:
+            place = self._place(request.frame) if request.is_navigation_request() else None
+        except Exception:  # noqa: BLE001 — 서비스 워커 요청 등은 frame 이 없다
+            place = None
+        if place is not None:
+            self.seen += 1
+            self.open[place] = request
+            self.codes[place] = None
+            self._bump()
+        super()._on_request(request)
+
+    def _on_response(self, response: Any) -> None:
+        try:
+            place = self._holder(response.request)
+            status = int(response.status)
+            attached = "attachment" in str((response.headers or {}).get("content-disposition", "")).lower()
+        except Exception:  # noqa: BLE001 — 읽지 못한 응답: 도착으로 치지 않는다
+            place, status, attached = None, 0, False
+        if place is not None:
+            self.codes[place] = status
+            if status in _NO_DOCUMENT_STATUS or attached:
+                self._end(place)
+            self._bump()
+        super()._on_response(response)
+
+    def _end(self, place: int) -> None:
+        self.open.pop(place, None)
+        self.bad = True
+
+    def _on_failed(self, request: Any) -> None:
+        place = self._holder(request)
+        if place is not None:
+            self._end(place)
+            self._bump()
+        super()._on_failed(request)
+
+    def _on_download(self, download: Any) -> None:
+        self.open.clear()
+        self.bad = True
+        self._bump()
+        super()._on_download(download)
+
+    def _on_nav(self, frame: Any) -> None:
+        place = self._place(frame)
+        if place is not None and place in self.open and self.codes.get(place):
+            self.http = self.codes[place]
+            self.open.pop(place)
+            if place == 0:
+                self.open.clear()  # 최상위가 바뀌었다 — 옛 하위 프레임의 요청은 없다
+            self.landings.append(place)
+            self.bad = self.ready = False
+            self._bump()
+        super()._on_nav(frame)
+
+    def _on_dcl(self, page: Any) -> None:
+        if self.landings and self.landings[-1] == 0:
+            self.ready = True
+            self._bump()
+        super()._on_dcl(page)
+
+    def leaving(self) -> bool:
+        return bool(self.open)
+
+    def landed_ok(self) -> bool:
+        """동기: 마지막으로 도착한 문서가 정상이고(HTTP < 400, http(s) 주소) 미결·실패한 이동이 없다. 그 뒤의 204·
+        다운로드·중단은 문서를 바꾸지 않는다."""
+        if not self.landings or self.open or self.failed or self.http is None or self.http >= 400:
+            return False
+        try:
+            return all(str(self.frames[i].url or "").startswith(("http://", "https://"))
+                       for i in {0, self.landings[-1]})
+        except Exception:  # noqa: BLE001 — 닫힌 페이지
+            return False
+
+    def holds(self) -> bool:
+        """동기: 이 기록으로 낸 성공(claim)이 지금도 맞는가."""
+        return self.landed_ok() if self.claim == "moved" else (self.seen == 0 and not self.failed)
+
+    async def next_event(self, deadline: float) -> bool:
+        """deadline(time.monotonic)까지 다음 기록을 기다린다. 없으면 False."""
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        self._changed.clear()
+        try:
+            await asyncio.wait_for(self._changed.wait(), timeout=left)
+        except asyncio.TimeoutError:
+            return False
+        return True
 
 
 #: 페이지를 옮길 수 있는 요소 액션(WS-25). type_text 는 press_enter 일 때만 —
@@ -1780,6 +1932,11 @@ _ENTER_READ_FN = (
     "(cs && typeof cs.has === 'function' && cs.has(n))) return {s: true}; "
     "const r = (" + _ENTER_STATE_JS + ")(n); r.s = false; return r; }"
 )
+#: WS-111 (#258): 그 칸이 아직 같은 문서에 붙어 있고 본문이 그대로인가(값은 밖으로 내지 않는다).
+_NEWLINE_KEPT_FN = ("function (body) { return this.isConnected && this.tagName === 'INPUT' && this.value === body"
+                    " ? (this.type === 'password' ? 'secret' : 'kept') : ''; }")
+_PASSWORD_FIELD_JS = ("el => el.tagName === 'INPUT' "
+                      "&& (el.type || '').toLowerCase() === 'password'")
 #: WS-91 (#246): data.after_enter 의 항목 수 상한.
 _AFTER_ENTER_OPTIONS_MAX = 50
 
@@ -2761,8 +2918,17 @@ class ActionDispatcher:
         handle = self.ctx.engine.get_handle(element_id)
         if handle is None:
             return None
+        # WS-111 (#258): 개행 Enter 직전 재판정 — 앞 키로 칸이 사라졌으면 다시 나타나기를 30초 기다리지 않는다(같은 거부). 판독
+        # 방식은 그대로 둔다: 즉시 판독으로 바꾸면 떠나기 직전의 옛 문서를 읽어 다음 Enter 가 더 나간다.
+        locator = self._locator_for(handle)
         try:
-            return await self._locator_for(handle).evaluate(_ENTER_INFO_JS)
+            if self.__dict__.get("_newline_recheck"):
+                try:
+                    return await locator.evaluate(_ENTER_INFO_JS, timeout=_NEWLINE_READ_S * 1000)
+                except Exception:  # noqa: BLE001 — 칸이 없으면 끝, 있는데 느렸으면 기존처럼 읽는다
+                    if await self._unless_leaving(locator.count()) == 0:
+                        return None
+            return await locator.evaluate(_ENTER_INFO_JS)
         except Exception:  # noqa: BLE001
             # 의도된 fail-safe(WS-48 점검): 읽기 실패 = 대상 판정 불가(None) — 게이트가 판정 불가로 막는다(fail-closed).
             return None
@@ -3691,10 +3857,13 @@ class ActionDispatcher:
         fence = self._live_fence()
         if fence is None or fence.enter_check is None:
             return
+        self._newline_recheck = _has_newline(params)
         try:
             ok = await fence.enter_check(action, params) is True
         except Exception:  # noqa: BLE001 — 다시 판정하지 못함: Enter 를 보내지 않는다
             ok = False
+        finally:
+            self._newline_recheck = False
         if not ok:
             raise _TargetRefused(self._typed_without_enter(
                 action, ErrorCode.HITL_UNATTENDED_BLOCKED,
@@ -4022,6 +4191,14 @@ class ActionDispatcher:
         self, action: ActionType, params: Dict[str, Any]
     ) -> ActionResult:
         """액션을 실행하고 `ActionResult`를 반환한다."""
+        try:
+            return await self._dispatch_action(action, params)
+        finally:
+            watch = self.__dict__.get("_enter_watch")
+            if isinstance(watch, _NewlineWatch) and not watch.owned:
+                self._enter_close()  # WS-111: 서버 없이 부른 끝 줄바꿈 입력 — 취소를 포함해 리스너를 남기지 않는다
+
+    async def _dispatch_action(self, action: ActionType, params: Dict[str, Any]) -> ActionResult:
         started = time.perf_counter()
         self._secret_origin_refused = False  # WS-103: 이 dispatch 의 출처 결속 거부 여부(secret_resolved=false)
         # WS-30: 계약 키(trigger_element_id 등)를 디스패처 키로 맞춘다.
@@ -4831,6 +5008,11 @@ class ActionDispatcher:
         if isinstance(sent, ActionResult):
             return sent
         before, root_before, popups, _on_popup = sent
+        typed = await self._newline_verdict(action, handle, params, healed_flag)
+        if typed is not None:
+            self._off_popup(_on_popup)
+            self._opened_pages = list(popups)
+            return typed
         observed = await self._observe_element_effect(
             action, handle, healed_flag, before, root_before, popups, _on_popup
         )
@@ -5508,6 +5690,7 @@ class ActionDispatcher:
         self._ws98_nav = None
         self.last_input_deadline = None
         self._enter_node = None
+        self._newline_next = None
         self._key_enter = None
         self.last_after_enter = None
         self._enter_expect = None
@@ -5558,6 +5741,8 @@ class ActionDispatcher:
         이미 실패한 결과(기존 E_TIMEOUT 등)는 그대로. watch 를 주지 않으면 이 디스패처의 지금 Enter 리스너."""
         if watch is None:
             watch = self.__dict__.get("_enter_watch")
+        if isinstance(watch, _NewlineWatch) and watch.claim and result.success:
+            return self._newline_final(result, watch)
         if (watch is None or not result.success or result.action not in (ActionType.TYPE_TEXT, ActionType.PRESS_KEY)
                 or not watch.final_failed()):
             return result
@@ -5646,7 +5831,10 @@ class ActionDispatcher:
         WS-98 (#257): nav_settle=True 에서도 건다(마감 없음 — 기다리지 않고 기록만, 최종 판정용). 서버 호출 안이면 그 호출이
         소유한다(CALL_OWNER)."""
         if self.__dict__.get("_enter_watch") is None:
-            watch = _EnterWatch(self._top_page())
+            newline, self._newline_next = self.__dict__.get("_newline_next"), None
+            frame = self.ctx.page if self.ctx.root_page is not None else None
+            watch = (_EnterWatch(self._top_page()) if newline is None
+                     else _NewlineWatch(self._top_page(), frame, *newline))
             self._enter_watch = watch if watch.active else None
             owner = CALL_OWNER.get()
             if owner is not None and self._enter_watch is not None:
@@ -5668,11 +5856,230 @@ class ActionDispatcher:
         관문(guard) 바로 뒤에 부른다 — 리스너는 동기라 관문과 키 사이에 await 가 늘지 않는다(WS-64)."""
         if self.ctx.nav_settle:
             self._enter_arm()  # WS-98 (#257): 기록만(마감 없음·대기 없음) — 최종 판정이 오류 문서·요청 실패를 본다
+            self._newline_mark()
             await target.press("Enter", timeout=5000)
             return
         self._enter_arm()
+        self._newline_mark()
         await target.press("Enter", timeout=5000, no_wait_after=True)
         self._enter_sent()
+
+    # -- WS-111 (#258): 한 줄 칸에 친 본문 끝 줄바꿈 — press_enter 와 같은 기준의 판정 ----------------------------------
+
+    @staticmethod
+    async def _single_line(target: Any) -> bool:
+        """입력할 그 노드가 한 줄 입력칸(<input>)인가. 못 읽으면 False(기존 판정)."""
+        try:
+            return await asyncio.wait_for(target.evaluate("el => el.tagName === 'INPUT'"), _NEWLINE_READ_S) is True
+        except Exception:  # noqa: BLE001
+            return False
+
+    async def _newline_ident(self, handle: ElementHandle, target: Any, fixed: bool) -> Any:
+        """그 칸의 격리 world 정체(값이 남았는지 볼 그 노드). 못 잡으면 None — 값으로는 성공시키지 않는다."""
+        try:
+            return await asyncio.wait_for(self._capture_node_ident(handle, target, fixed), _KEY_FIELD_TIMEOUT_S)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _newline_mark(self) -> None:
+        """그 Enter 를 보내는 지금(동기) — 이 시각 뒤에 시작된 이동만 이 입력의 이동이다."""
+        watch = self.__dict__.get("_enter_watch")
+        if isinstance(watch, _NewlineWatch):
+            watch.sent_at = time.monotonic()
+
+    async def _newline_verdict(self, action: ActionType, handle: ElementHandle, params: Dict[str, Any],
+                               healed: bool) -> Optional[ActionResult]:
+        """그 Enter 로 문서가 정상적으로 바뀌었거나(moved) 본문이 그 칸에 그대로면(kept) 성공 결과, 아니면 None —
+        기존 판정이 이어진다. 이동은 사실만 알린다(제출·검색이 됐다고 하지 않는다)."""
+        watch = self.__dict__.get("_enter_watch")
+        if not isinstance(watch, _NewlineWatch) or watch.sent_at is None:
+            return None
+        on = bool(self.ctx.nav_settle)
+        started = time.monotonic()
+        # off: 이동이 끝나기를 기다리지 않는다 — Enter 뒤 공유 예산(_KEY_FIELD_TIMEOUT_S) 안에서 본 것만. 이동이 시작되는지는
+        # 어느 쪽이든 감지 창만큼 본다(키 직후에는 제출 요청이 아직 나가지 않아 값이 남은 것처럼 보인다).
+        detect = (started if on else watch.sent_at) + NAV_DETECT_MS / 1000
+        limit = started + NAV_SETTLE_TIMEOUT_MS / 1000 if on else watch.sent_at + _KEY_FIELD_TIMEOUT_S
+        while not watch.seen and await watch.next_event(detect):
+            pass
+        claim = ""
+        left = "" if watch.seen else await self._newline_kept(watch)
+        if left and not watch.seen:
+            claim = "kept"
+        elif watch.seen and await self._newline_moved(watch, on, limit):
+            claim = "moved"
+        conceal = bool(params.get(_CONCEAL_KEY)) or left == "secret"
+        if not claim:
+            if not watch.adopted:
+                self._newline_drop(watch)
+            elif watch.deadline is not None and not watch.open and watch.remaining() < _KEY_FIELD_TIMEOUT_S:
+                # 정해진 이동(오류 문서·문서 없음 등)은 기존 판정이 읽을 시간을 돌려준다 — 마감 초과로 '이동 시작' 성공이
+                # 되지 않게. 아직 미결이면 마감 그대로(기존 결과와 시간).
+                watch.deadline = time.monotonic() + _KEY_FIELD_TIMEOUT_S
+            return None
+        watch.expect = (params.get("text"), conceal)
+        data: Dict[str, Any] = {"element_id": handle.element_id}
+        if claim == "kept":
+            kept = PageStateSnapshot(url="", dom_node_count=0, element_value=watch.body)
+            data["signals"] = verify_post_condition(kept, kept, expected_value=watch.body, conceal_value=conceal).signals
+        else:
+            data["signals"] = ["navigated"]
+            if on:
+                self._nav_info = {"nav_wait_ms": round((time.monotonic() - started) * 1000, 1), "nav_committed": True}
+        watch.claim = claim
+        return self._result(success=True, action=action, healed=healed, data=data, reobserve_required=claim == "moved",
+                            retry_safe=is_retry_safe(action, FailurePhase.POST_DISPATCH))
+
+    def _newline_drop(self, watch: _NewlineWatch) -> None:
+        """기존 경로가 듣지 않던 입력 — 새 판정이 없으면 들은 것을 모두 되돌린다(기존 판정·서버 꼬리 그대로)."""
+        self._enter_watch = None
+        self.last_input_deadline = None
+        watch.close()
+        owner = CALL_OWNER.get()
+        if owner is not None and owner.get("watch") is watch:
+            owner.pop("watch")
+
+    async def _newline_kept(self, watch: _NewlineWatch) -> str:
+        """그 고정 노드가 같은 문서에 있고 값이 본문 그대로인가(격리 world) — "kept"·"secret"(비밀번호 칸), 아니면 ""."""
+        if watch.ident is None:
+            return ""
+        cdp, frame_id, backend, loader = watch.ident
+        body = watch.body
+
+        async def run(context_id: int) -> Any:
+            found = await cdp.send("DOM.resolveNode", {"backendNodeId": backend, "executionContextId": context_id})
+            object_id = (found.get("object") or {}).get("objectId")
+            try:
+                return await cdp.send("Runtime.callFunctionOn", {
+                    "objectId": object_id, "functionDeclaration": _NEWLINE_KEPT_FN,
+                    "arguments": [{"value": body}], "returnByValue": True})
+            finally:
+                try:
+                    await cdp.send("Runtime.releaseObject", {"objectId": object_id})
+                except Exception:  # noqa: BLE001 — 문서가 이미 바뀜: 무해
+                    pass
+
+        try:
+            out = await asyncio.wait_for(self._in_gate_world(cdp, frame_id, run, expect_loader=loader),
+                                         _KEY_FIELD_TIMEOUT_S)
+        except Exception:  # noqa: BLE001 — 못 읽음: 성공 근거 없음
+            return ""
+        said = (out.get("result") or {}).get("value") if isinstance(out, dict) else None
+        return said if said in ("kept", "secret") else ""
+
+    async def _newline_moved(self, watch: _NewlineWatch, on: bool, limit: float) -> bool:
+        """그 Enter 뒤에 시작된 문서가 도착했고 지금 그 자리의 문서가 정상인가. 미결·불명은 False.
+
+        처음 도착한 문서가 Enter 뒤에 시작된 것임을 확인한 뒤(그 전에 시작된 이동이면 그 문서가 일으킨 다음 이동도 이
+        입력의 것이 아니다), on 이면 DCL 까지(상한 안) 기다려 마지막 문서를 본다."""
+        proven = False
+        while True:
+            turn = watch.turn
+            if watch.landings and not proven:
+                proven = len(watch.landings) == 1 and await self._newline_fresh(watch, limit)
+                if not proven:
+                    return False
+            late = time.monotonic() >= limit
+            if late and not on:
+                return False
+            if on and proven and not late and not watch.ready and not watch.open and watch.landings[-1] != 0:
+                # 하위 프레임 문서: Page 의 DCL 이벤트는 최상위 것뿐이다 — 그 프레임의 상태로 기다린다.
+                try:
+                    await watch.frames[1].wait_for_load_state("domcontentloaded",
+                                                              timeout=max(1.0, (limit - time.monotonic()) * 1000))
+                except Exception:  # noqa: BLE001 — 상한 초과·프레임 분리
+                    pass
+                watch.ready = True
+            # bad: 읽는 중에 문서 없는 이동이 끼면 그 문서의 DCL 은 오지 않는다 — 기다리지 않고 지금 문서를 본다.
+            if proven and not watch.open and (not on or late or watch.ready or watch.bad):
+                if await self._newline_document_ok(watch, limit) and watch.turn == turn:
+                    return watch.landed_ok()
+                if watch.turn == turn:
+                    return False
+                if not late:
+                    continue
+            if late:
+                return False
+            # 문서 없이 끝났으면 새 이동이 시작되는지 감지 창만큼만 더 본다.
+            wait = min(limit, time.monotonic() + NAV_DETECT_MS / 1000) if watch.bad and not watch.open else limit
+            if watch.turn == turn and not await watch.next_event(wait) and watch.bad and not watch.open:
+                return False
+
+    async def _newline_eval(self, place: int) -> Tuple[Any, str]:
+        """도착한 자리(0 최상위, 1 그 칸의 프레임)의 (CDP 세션, frameId)."""
+        if place == 0:
+            return await self._gate_cdp_for(self._top_page()), ""
+        world = await self._select_frame_world()
+        if world is None:
+            raise RuntimeError("프레임을 찾지 못함")
+        return world[0], world[1]
+
+    async def _newline_fresh(self, watch: _NewlineWatch, limit: float) -> bool:
+        """지금 그 자리의 문서가 Enter 를 보낸 **뒤에** 시작된 이동의 것인가 — 문서 나이(performance.now, 이동 시작부터 잰
+        단조 시간, 격리 world)를 판독 전후 시각과 견준다. 판독 왕복만큼의 불확실은 짧게 다시 읽어 줄이고, 그래도 증명되지
+        않으면 False."""
+        place = watch.landings[0]
+        sent_at = watch.sent_at or 0.0
+        # 이미 도착한 문서의 짧은 판독은 마친다. 부하로 왕복이 길면 증명될 때까지 이 시각까지 다시 읽는다.
+        until = max(min(limit, time.monotonic() + _NEWLINE_READ_S), time.monotonic() + 0.05)
+
+        async def age() -> Any:
+            cdp, frame_id = await self._newline_eval(place)
+
+            async def run(context_id: int) -> Any:
+                before = time.monotonic()
+                got = await cdp.send("Runtime.evaluate", {
+                    "expression": "performance.now()", "contextId": context_id, "returnByValue": True})
+                return before, got, time.monotonic()
+
+            return await self._in_gate_world(cdp, frame_id, run)
+
+        while time.monotonic() < until:
+            try:
+                before, got, after = await asyncio.wait_for(age(), max(0.01, until - time.monotonic()))
+                lived = float((got.get("result") or {})["value"]) / 1000
+            except Exception:  # noqa: BLE001 — 문서가 또 바뀜·판독 실패
+                return False
+            if len(watch.landings) != 1:
+                return False
+            if before - lived >= sent_at:
+                return True
+            if after - lived < sent_at:
+                return False
+            await asyncio.sleep(0.002)
+        return False
+
+    async def _newline_document_ok(self, watch: _NewlineWatch, limit: float) -> bool:
+        """도착한 자리와 최상위가 브라우저 오류 문서가 아닌가."""
+        async def read() -> bool:
+            for place in {0, watch.landings[-1]}:
+                cdp, frame_id = await self._newline_eval(place)
+                frame = await self._late_frame(cdp, frame_id)
+                if frame is None or frame["error"]:
+                    return False
+            return True
+
+        try:
+            return await asyncio.wait_for(read(), min(_NEWLINE_READ_S, max(0.05, limit - time.monotonic())))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _newline_final(self, result: ActionResult, watch: _NewlineWatch) -> ActionResult:
+        """반환 직전 **동기** 확인 — 끝 줄바꿈으로 낸 새 성공의 근거가 사라졌거나(미결·실패한 이동, 오류 문서) 서버가 차단을
+        봤으면 기존 실패 모양으로 되돌린다."""
+        blocked = watch.claim == "moved" and any(result.data.get(k) is not None for k in ("challenge", "egress"))
+        if watch.holds() and not blocked:
+            return result
+        empty = PageStateSnapshot(url="", dom_node_count=0)
+        post = verify_post_condition(empty, empty, expected_value=watch.expect[0], conceal_value=watch.expect[1])
+        failed = self._result(
+            success=False, action=result.action, retry_safe=False, error_code=ErrorCode.TIMEOUT,
+            error_message=(f"사후조건 미충족({post.detail}). "
+                           f"{result.action.value}는 재시도 시 부작용이 중복될 수 있어 중단합니다."),
+            reobserve_required=True, healed=result.healed)
+        failed.data = {k: v for k, v in result.data.items()
+                       if k not in ("signals", "element_id", "nav_wait_ms", "nav_committed")}
+        return failed
 
     async def _enter_node_note(self, handle: ElementHandle, params: Dict[str, Any], target: Any, fixed: bool) -> None:
         """#246: Enter 직전(관문보다 앞) — 그 고정 노드의 정체와 지금 값(내부 비교용)을 잡는다. 민감 칸이면 잡지 않는다."""
@@ -6240,18 +6647,55 @@ class ActionDispatcher:
             # 등) 같은 selector 의 새 노드를 기다린다.
             bound = _BOUND_NODE.get()
             locator = bound if bound is not None else self._locator_for(handle)
-            return bool(
-                await locator.evaluate(
-                    "el => el.tagName === 'INPUT' "
-                    "&& (el.type || '').toLowerCase() === 'password'"
-                )
-            )
+            return bool(await locator.evaluate(_PASSWORD_FIELD_JS))
         except Exception:  # noqa: BLE001
             return False
 
+    async def _sensitive_field_soon(self, handle: ElementHandle, wait: bool) -> bool:
+        """WS-111 (#258): 개행 입력의 부작용 뒤 민감 칸 판독 — is_sensitive_field 와 같은 판독이되 칸이 사라졌으면(문서가
+        바뀜·제거) Locator 기본 대기(30초)를 쓰지 않는다. 그때까지의 민감 판정(sticky)은 부르는 쪽이 유지한다.
+
+        wait=False(새 판정 대상)면 지금 있는 칸만 본다. wait=True(그 밖의 개행)면 짧은 상한까지 — Enter 의 공유 마감이 있으면
+        그 마감을 막 넘길 때까지 기다려, 마감이 지난 뒤의 기존 판정(nav_settle=False 의 이동 시작)이 그대로 이어지게 한다."""
+        if _BOUND_NODE.get() is not None:
+            return await self.is_sensitive_field(handle)
+        locator = self._locator_for(handle)
+        try:
+            if wait:
+                watch = self.__dict__.get("_enter_watch")
+                limit = watch.remaining() + 0.03 if watch is not None and watch.deadline is not None else _NEWLINE_READ_S
+                try:
+                    return bool(await locator.evaluate(_PASSWORD_FIELD_JS, timeout=limit * 1000))
+                except Exception:  # noqa: BLE001 — 칸이 없으면 끝, 있는데 느렸으면 아래에서 마저 읽는다
+                    pass
+            return await self._unless_leaving(locator.evaluate_all(
+                f"els => els.length === 1 && ({_PASSWORD_FIELD_JS})(els[0])")) is True
+        except Exception:  # noqa: BLE001 — 못 읽음: 기존 판독 실패와 같다
+            return False
+
+    async def _unless_leaving(self, reading: Any) -> Any:
+        """WS-111 (#258): 개행 입력 뒤 판독(reading)을 기다린다 — 그 Enter 로 시작된 문서 요청이 미결이면 새 문서가 올
+        때까지 막히는 대신 짧은 상한(Enter 의 공유 마감, 없으면 _NEWLINE_READ_S)에서 TimeoutError. 그 밖에는 느린 페이지도
+        끝까지 기다린다 — 민감 판독을 시간 때문에 놓치지 않는다."""
+        task = asyncio.ensure_future(reading)
+        try:
+            while True:
+                watch = self.__dict__.get("_enter_watch")
+                leaving = watch is not None and watch.leaving()
+                limit = _NEWLINE_READ_S if leaving and watch.deadline is None else 0.05
+                if leaving and watch.deadline is not None:
+                    limit = max(limit, watch.remaining())
+                done, _ = await asyncio.wait({task}, timeout=limit)
+                if done:
+                    return task.result()
+                if leaving:
+                    raise asyncio.TimeoutError()
+        finally:
+            task.cancel()
+
     async def _mark_sensitive_input(
         self, handle: ElementHandle, params: Dict[str, Any], text: str, after_input: bool = False,
-        target: Any = None, fixed: bool = False,
+        target: Any = None, fixed: bool = False, soon: Optional[bool] = None,
     ) -> None:
         """입력 액션의 한 시점에서 민감 칸을 판정하고, 민감이면 친 값을 등록한다(WS-55 R2).
 
@@ -6261,7 +6705,8 @@ class ActionDispatcher:
         """
         if params.get(_CONCEAL_KEY):
             return
-        if not await self.is_sensitive_field(handle):
+        if not await (self.is_sensitive_field(handle) if soon is None
+                      else self._sensitive_field_soon(handle, soon)):
             # WS-85 (#218, 리뷰 B4): 입력 직후 격리 world 의 activeElement(키가 실제로 간 곳)가 비밀번호 칸이면 OR — 페이지가
             # type getter 를 바꿔도 원본 type 을 본다. 결속이 필요 없는 판독이라 입력 직후에만 보고, 못 읽으면 지금 동작 그대로
             # (일반 입력을 비밀로 등록하는 과잉 가림 금지).
@@ -6269,7 +6714,11 @@ class ActionDispatcher:
             # 포커스를 다른 비밀번호 칸으로 옮겼다고 검색어를 비밀로 등록하지 않는다(다르거나 못 읽으면 기준 동작).
             if not after_input or target is None:
                 return
-            focus = await self._isolated_focus_field()
+            try:
+                focus = await (self._isolated_focus_field() if soon is None
+                               else self._unless_leaving(self._isolated_focus_field()))
+            except asyncio.TimeoutError:  # WS-111: 떠나는 문서 — 못 읽음(기존과 같다)
+                return
             if not (isinstance(focus, dict) and focus.get("s") is True):
                 return
             key = await self._target_node_key(target, fixed)  # 격리 판독이 비밀번호 칸일 때만(평범한 입력 왕복 0)
@@ -6344,11 +6793,19 @@ class ActionDispatcher:
             return None
         return key if isinstance(key, str) and key else None
 
-    @staticmethod
-    async def _register_field_value(target: Any) -> None:
-        """민감 칸의 현재 값 전체를 자격증명 등급으로 등록한다(WS-78 NB1). 못 읽으면 조용히(친 text 는 이미 등록)."""
+    async def _register_field_value(self, target: Any, quick: bool = False) -> None:
+        """민감 칸의 현재 값 전체를 자격증명 등급으로 등록한다(WS-78 NB1). 못 읽으면 조용히(친 text 는 이미 등록).
+        quick(WS-111 #258 개행 입력): 칸이 떠난 문서에 있었으면 다시 나타나기를 기다리지 않는다."""
+        script = "el => typeof el.value === 'string' ? el.value : ''"
         try:
-            value = await target.evaluate("el => typeof el.value === 'string' ? el.value : ''")
+            if quick:
+                if callable(getattr(target, "evaluate_all", None)):
+                    read = target.evaluate_all(f"els => els.length === 1 ? ({script})(els[0]) : ''")
+                else:
+                    read = target.evaluate(script)
+                value = await self._unless_leaving(read)
+            else:
+                value = await target.evaluate(script)
         except Exception:  # noqa: BLE001
             return
         if isinstance(value, str) and value:
@@ -7196,10 +7653,19 @@ class ActionDispatcher:
             if progress is not None:
                 progress["sent"] = True
 
+        lines = False  # WS-111 (#258): text 에 줄바꿈이 있다
+        newline: Optional[str] = None  # WS-111 (#258): 새 판정 대상(한 줄 칸 + 끝 줄바꿈 1개)의 본문
         enter_fixed = fixed  # WS-103: 비밀값 결속으로 고정 노드가 돼도 Enter 재판정 조건은 원래 대상 종류 그대로
 
         async def before_enter() -> None:
             # WS-88 (#248 B4): 고정 노드(게이트 묶음)일 때만 — Enter 직전 같은 칸 재판정.
+            if lines and params.get(_CONCEAL_KEY) and not params.get("clear_before", True):
+                # WS-111 (#258): 덧붙인 민감 칸의 전체 값 — Enter 로 문서가 떠나면 뒤에서는 읽지 못한다.
+                await self._register_field_value(target, lines)
+            if newline is not None:
+                # WS-111 (#258): 그 Enter 를 받을 칸의 정체 — 관문보다 앞(관문과 키 사이 await 를 늘리지 않는다).
+                self._newline_next = (await self._newline_ident(handle, target, fixed), newline,
+                                      self._live_fence() is not None and not self._manual_active())
             if enter_fixed:
                 await self._enter_recheck(action, handle, params, target)
 
@@ -7244,12 +7710,16 @@ class ActionDispatcher:
             # clear 후·입력 후에도 다시 보아 새로 민감해진 칸도 등록한다(OR). SecretStore 해석 값은 _resolve_secret
             # 에서 이미 등록했다. 일반 칸의 값(검색어)은 에이전트가 자기 호출 인자로 이미 아는 값이라 등록하지 않는다
             # (과잉 가림 방지, 결정 A).
+            lines = _has_newline(params)  # WS-111 (#258): 첫 부작용 뒤 판독은 사라진 칸을 30초 기다리지 않는다
             await self._mark_sensitive_input(handle, params, text)
             if params.get("clear_before", True):
                 await guard(action, params)  # R2 B1: clear(fill("")) 도 페이지를 바꾼다 — 민감 칸 판정 await 뒤 재판정
                 await target.fill("", timeout=5000, **fk)
                 sent()
-                await self._mark_sensitive_input(handle, params, text)
+                await self._mark_sensitive_input(handle, params, text, soon=True if lines else None)
+            newline = _newline_body(params)
+            if newline is not None and not await self._single_line(target):
+                newline = None  # textarea·contenteditable: 줄바꿈도 글자다 — 기존 판정
             if self._manual_active():
                 # R2 B1: 목록이 있으면 포커스·글자마다 재판정(글자 사이에 목록 사이트로 바뀌면 남은 글자를 보내지 않음).
                 # Playwright type 과 같은 입력(포커스 + 키보드 type) — 프레임 안이어도 키보드는 최상위 Page 의 것.
@@ -7266,9 +7736,12 @@ class ActionDispatcher:
                     if ch in "\r\n":
                         await before_enter()  # WS-88 B4: 줄바꿈(Enter)도 그 앞에서 같은 칸 재판정
                     await guard(action, params)
+                    if newline is not None and ch in "\r\n":
+                        self._enter_arm()
+                        self._newline_mark()
                     await keyboard.type(ch)
             else:
-                if self._live_fence() is not None and ("\n" in text or "\r" in text):
+                if newline is not None or (self._live_fence() is not None and ("\n" in text or "\r" in text)):
                     # WS-85 R1 (검증 B2): 줄바꿈(Enter = 폼 제출)마다 그 앞에서 문서 확인 — 글자 입력 중 문서가 바뀌면 새 문서의
                     # 폼으로 Enter 를 보내지 않는다. Playwright type 의 '\n'·'\r' 은 Enter 한 번(같은 키)이다.
                     await self._type_fenced(action, params, target, text, guard, before_enter, self._press_enter)
@@ -7276,7 +7749,8 @@ class ActionDispatcher:
                     await guard(action, params)
                     await target.type(text, timeout=5000)
                 sent()
-            await self._mark_sensitive_input(handle, params, text, after_input=True, target=target, fixed=fixed)
+            await self._mark_sensitive_input(handle, params, text, after_input=True, target=target, fixed=fixed,
+                                             soon=newline is None if lines else None)
             if params.get(_CONCEAL_KEY):
                 await self._mark_concealed_field()  # R1 (검증 B3): 뒤 press_key Enter 도 이 칸을 민감 칸으로
             elif params.get("clear_before", True):
@@ -7285,7 +7759,7 @@ class ActionDispatcher:
             if params.get(_CONCEAL_KEY) and not params.get("clear_before", True):
                 # WS-78 NB1: 덧붙이기(clear_before=false)면 칸 전체 값(기존 값 + 친 글자)도 등록한다 — 인자 text 만
                 # 등록하면 칸에 남은 앞부분과 이어진 완성값이 가려지지 않는다.
-                await self._register_field_value(target)
+                await self._register_field_value(target, lines)
             # R1 B2: 반환 직전 확인(enter_tail_final)이 기준 실패 문구를 만들 기대값·가림 여부(사후조건 판정과 같은 params).
             self._enter_expect = (params.get("text"), bool(params.get(_CONCEAL_KEY)))
             if params.get("press_enter"):
