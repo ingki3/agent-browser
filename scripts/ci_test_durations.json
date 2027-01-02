@@ -96,7 +96,6 @@
  "tests/interface/test_ws110_received_document.py": 90.0,
  "tests/interface/test_ws110_wait_text.py": 2.5,
  "tests/interface/test_ws111_clone_click.py": 3.2,
- "tests/interface/test_ws111_newline_enter.py": 135.0,
  "tests/interface/test_ws111_select_index.py": 33.0,
  "tests/interface/test_ws111_selector_absent.py": 26.0,
  "tests/interface/test_ws29_handoff_hub.py": 0.9,
