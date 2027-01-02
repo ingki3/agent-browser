@@ -1498,20 +1498,11 @@
    "action": "click",
    "current_url": "http://SITE_A/sparse",
    "data": {
-    "dialog": null,
-    "gate_basis": {
-     "matched_keyword": null,
-     "name": "",
-     "source": "unresolved"
-    },
-    "login_hint": "맥에서: --profile 로 서버를 띄워야 로그인이 유지됨 (이후 agent-browser login URL --profile 이름).",
-    "pre_approve_hint": "click:*",
-    "requires_confirmation": false,
-    "risk": "high"
+    "match_count": 0
    },
-   "error_code": "E_HITL_UNATTENDED_BLOCKED",
-   "error_message": "무인 모드에서 사전 승인되지 않은 고위험 액션 (대상 판정 불가(selector 가 0개 요소에 맞음) — 안전하게 차단) — 이 액션을 허용하려면 서버를 `--pre-approve \"click:*\"` 으로 다시 띄우거나 `--mode interactive` 를 쓰세요. 사용자에게 이 안내를 전하고 멈추세요.",
-   "reobserve_required": false,
+   "error_code": "E_ELEMENT_NOT_FOUND",
+   "error_message": "누를 대상을 찾지 못해 누르지 않았습니다. browser_observe_page로 다시 관찰하세요.",
+   "reobserve_required": true,
    "retry_safe": true,
    "snapshot_epoch": 1,
    "success": false,

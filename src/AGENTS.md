@@ -1167,7 +1167,8 @@ href 가 완전히 같으면 자리표시자로 보고 준비 대기와 같은 �
 `click(selector)` 가 2~50개 요소에 맞으면 게이트(`BrowserMCPServer._ambiguous_low_risk`)가 후보 전부를 기존
 `assess_risk`(이름·selector·문맥 신호)로 보고, **모두** HIGH 가 아니면 누르지 않고 `E_ELEMENT_NOT_FOUND` +
 `data.ambiguous_target`(후보 최대 5개, 이름은 `safe_page_text`) + `reobserve_required` 로 돌려준다(승인 증표 없음).
-하나라도 HIGH·50개 초과·0개·읽기 실패는 기존 판정 불가(승인 경로) 그대로. `click:*` 로 게이트가 열려도
+하나라도 HIGH·50개 초과·읽기 실패는 기존 판정 불가(승인 경로) 그대로. 0개·선택자 문법 오류는 누를 대상이 없어 승인·증표
+소비보다 먼저 그 자리에서 끝난다(WS-111 #338, `_selector_zero_end` — 다시 찾지 않는다, 문서가 바뀌는 중의 0 은 제외). `click:*` 로 게이트가 열려도
 디스패처(`_handle_for_selector`)가 같은 모양으로 거부한다. 형제 액션은 계약상 selector 를 받지 않아 이 경로에 오지
 않는다. 레시피 재생은 element_id 로만 실행하므로 `target_ambiguous` 와 겹치지 않는다. 테스트
 `tests/interface/test_ws39_ambiguous_selector.py`(14개, 사보타주: 고위험 후보 검사 제거·첫 요소 클릭에서 실패 확인).

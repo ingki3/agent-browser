@@ -28,6 +28,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -954,6 +955,29 @@ def ambiguous_message(count: int) -> str:
     """모호한 selector 의 오류 문구(서버 문구 — 페이지 유래 문자열을 섞지 않는다)."""
     return (f"selector 가 {int(count)}개 요소에 맞습니다 — browser_observe_page 로 관찰한 뒤 "
             "element_id 로 다시 고르세요")
+
+
+#: WS-111 (#338): 누를 대상이 없을 때·선택자를 해석하지 못할 때의 고정 문구(선택자·예외 원문·페이지 글자 없음).
+SELECTOR_NONE_MESSAGE = "누를 대상을 찾지 못해 누르지 않았습니다. browser_observe_page로 다시 관찰하세요."
+SELECTOR_SYNTAX_MESSAGE = "선택자 문법 오류로 누르지 않았습니다. browser_observe_page로 다시 관찰하세요."
+SELECTOR_UNREAD_MESSAGE = "선택자로 대상을 확인하지 못해 누르지 않았습니다. browser_observe_page로 다시 관찰하세요."
+#: Playwright 의 locator.count() 가 선택자 자체를 거부한 진단 — 머리부터 맞춘다(선택자 글자가 진단을 흉내 내도 맞지 않음).
+#: 모르는 엔진·실행 문맥 파괴·일반 SyntaxError(정규식 등)는 넣지 않는다.
+_SELECTOR_PARSE_RE = re.compile(
+    r"Locator\.count: (?:"
+    r"(?:Unexpected|Unsupported) token \".*\" while parsing css selector \".*\"\. Did you mean to CSS\.escape it\?"
+    r"|SyntaxError: Failed to execute '(?:querySelector(?:All)?|matches)' on '\w+': '.*' is not a valid selector\."
+    r"|SyntaxError: Failed to execute 'evaluate' on 'Document': The string '.*' is not a valid XPath expression\."
+    r"|InvalidSelectorError: (?:Unexpected (?:end of selector|symbol \"[^\n]*\") while parsing selector `.*`[^\n]*"
+    r"|Error while parsing selector `.*`[^\n]*)"
+    r")(?:\n    at .*)?", re.DOTALL)
+
+
+def _selector_parse_error(exc: BaseException) -> bool:
+    """WS-111 (#338): locator.count() 가 던진 이 예외가 '선택자 문법이 틀림'인가(Playwright 오류 + 진단 전체 형식)."""
+    from playwright.async_api import Error as PlaywrightError
+
+    return isinstance(exc, PlaywrightError) and _SELECTOR_PARSE_RE.fullmatch(str(exc)) is not None
 
 
 def ambiguous_target_view(count: int, infos: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
@@ -1990,6 +2014,8 @@ class _SelectRefused(_TargetRefused):
 
 #: WS-80: 사후 확인이 '고른 option == 해석한 option' 을 확인했다(params 내부 키 — 기대 상태 충족, 이미 고른 값 재선택 포함).
 _SELECT_CONFIRMED_KEY = "_select_confirmed"
+#: WS-111 (#283): 이미 선택돼 있던 활성 선택지를 순번으로 다시 골랐다(params 내부 키 — 해석 결과, 끝난 뒤 확인할 근거).
+_SELECT_AGAIN_KEY = "_select_again"
 
 
 class _HiddenRefused(_TargetRefused):
@@ -2648,11 +2674,58 @@ class ActionDispatcher:
 
     # -- HITL 판정 보조 (WS-30 추가 A, 항목 6) -------------------------------
 
+    # WS-111 (#338): click(selector) 의 개수 조회 지점은 모두 아래 둘을 거친다. 실제 정수 0 과 선택자 문법 오류만 '끝낼
+    # 판독'이다 — {"unresolved", "absent": 결과}면 그 호출은 그 자리에서 끝나고 대상을 다시 찾지 않는다(다시 찾으면 그사이
+    # 나타난, 고위험일 수 있는 노드를 판정 없이 누른다). 그 밖의 해석 실패는 각 지점의 기존 규칙 그대로다.
+
+    def _selector_syntax_end(self, exc: BaseException) -> Optional[Dict[str, Any]]:
+        """locator 생성·count() 예외가 선택자 문법 오류면 끝낼 판독, 아니면 None."""
+        if not _selector_parse_error(exc):
+            return None
+        return {"unresolved": "selector 문법 오류", "absent": self._selector_absent(SELECTOR_SYNTAX_MESSAGE)}
+
+    async def _selector_zero_end(self, count: Any) -> Optional[Dict[str, Any]]:
+        """count() 가 정수 0 이면 끝낼 판독, 아니면 None(추가 왕복 없음). 문서가 바뀌는 중에 본 0 은 "absent" 대신
+        "moved"(문서 거부): 기존 판정(승인·문서 거부)에 두되 이 호출에서는 누르지 않는다."""
+        if type(count) is not int or count != 0:
+            return None
+        moved = await self._zero_read_moved()
+        out: Dict[str, Any] = {"unresolved": "selector 가 0개 요소에 맞음"}
+        if moved is None:
+            out["absent"] = self._selector_absent(SELECTOR_NONE_MESSAGE)
+        else:
+            out["moved"] = self._fence_result(ActionType.CLICK, moved)
+        return out
+
+    async def _zero_read_moved(self) -> Optional[str]:
+        """0개를 본 문서가 이 호출의 게이트가 잡은 문서 그대로면 None, 바뀌었거나 바뀌는 중이거나 알 수 없으면 사유."""
+        fence = self.__dict__.get("_fence")
+        if fence is None:
+            return "문서를 확인할 수 없음"
+        if fence.tripped is None:
+            try:
+                now: Any = await self._fence_loaders()
+            except Exception:  # noqa: BLE001 — 지금 문서를 못 읽음
+                now = ()
+            if fence.tripped is None and now == fence.loaders and all(now):
+                return None
+        return fence.tripped or "문서가 바뀜"
+
+    def _selector_absent(self, message: str) -> ActionResult:
+        """누를 대상이 없음(0개·문법 오류) — 입력 전 실패."""
+        return self._result(
+            success=False, action=ActionType.CLICK, retry_safe=True,
+            error_code=ErrorCode.ELEMENT_NOT_FOUND,
+            error_message=message,
+            reobserve_required=True,
+            data={"match_count": 0} if message is SELECTOR_NONE_MESSAGE else None,
+        )
+
     async def describe_selector_target(self, selector: str) -> Dict[str, Any]:
         """selector 가 가리키는 요소를 현재 활성 컨텍스트에서 해석해 이름을 읽는다.
 
-        정확히 1개일 때만 {"name": …}. 0개·여러 개·읽기 실패면 {"unresolved": 사유} —
-        게이트는 이를 고위험으로 본다(fail-closed).
+        정확히 1개일 때만 {"name": …}. 여러 개·읽기 실패면 {"unresolved": 사유} —
+        게이트는 이를 고위험으로 본다(fail-closed). 0개·문법 오류는 끝낼 판독(_selector_zero_end).
 
         WS-39: 2개 이상(상한 `AMBIGUOUS_SCAN_CAP` 이하)이면 후보 전부의 판정 정보를 함께 싣는다 —
         {"unresolved", "ambiguous": {"count", "infos": [...]}}. 게이트가 후보를 하나씩 기존 판정으로
@@ -2662,7 +2735,10 @@ class ActionDispatcher:
             locator = self.ctx.page.locator(selector)
             count = await locator.count()
         except Exception as exc:  # noqa: BLE001
-            return {"unresolved": f"selector 해석 실패: {type(exc).__name__}"}
+            return self._selector_syntax_end(exc) or {"unresolved": f"selector 해석 실패: {type(exc).__name__}"}
+        ended = await self._selector_zero_end(count)
+        if ended is not None:
+            return ended
         if count != 1:
             out: Dict[str, Any] = {"unresolved": f"selector 가 {count}개 요소에 맞음"}
             if 2 <= count <= AMBIGUOUS_SCAN_CAP:
@@ -2734,8 +2810,9 @@ class ActionDispatcher:
             return f"focus:{params['key']}"
         return None
 
-    async def _pin_locator(self, params: Dict[str, Any]) -> Tuple[Any, str]:
-        """디스패처가 실행 때 지목할 바로 그 로케이터(element_id → _locator_for, selector → 정확히 1개)."""
+    async def _pin_locator(self, params: Dict[str, Any]) -> Tuple[Any, Any]:
+        """디스패처가 실행 때 지목할 바로 그 로케이터(element_id → _locator_for, selector → 정확히 1개). 못 정하면 (None, 사유
+        — 0개·문법 오류면 끝낼 판독 dict)."""
         element_id = params.get("element_id")
         if element_id:
             handle = self.ctx.engine.get_handle(element_id)
@@ -2745,7 +2822,16 @@ class ActionDispatcher:
         selector = params.get("selector")
         if selector:
             locator = self.ctx.page.locator(selector)
-            count = await locator.count()
+            try:
+                count = await locator.count()
+            except Exception as exc:  # noqa: BLE001
+                ended = self._selector_syntax_end(exc)
+                if ended is None:
+                    raise
+                return None, ended
+            ended = await self._selector_zero_end(count)
+            if ended is not None:
+                return None, ended  # WS-111: 0개 — 결속하지 않는다
             if count != 1:
                 return None, f"selector 가 {count}개 요소에 맞음"
             return locator.first, ""
@@ -2767,7 +2853,7 @@ class ActionDispatcher:
             else:
                 locator, why = await self._pin_locator(params)
                 if locator is None:
-                    return {"unresolved": why}
+                    return why if isinstance(why, dict) else {"unresolved": why}
                 node = await locator.element_handle(timeout=2000)
                 why = "대상 노드 없음"
                 frame = self.ctx.page
@@ -2974,7 +3060,7 @@ class ActionDispatcher:
         except Exception as exc:  # noqa: BLE001
             return f"대상 확인 실패: {type(exc).__name__}"
         if locator is None:
-            return why
+            return str(why["unresolved"]) if isinstance(why, dict) else why
         return await self._pin_mismatch(pin, locator)
 
     async def pinned_target_check(self, pin: Any, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -3444,12 +3530,16 @@ class ActionDispatcher:
         """WS-85 (#163): selector 클릭 대상(정확히 1개)의 판정 정보를 격리 world 에서 — {"info", "node"} 또는 {"unresolved"}."""
         try:
             locator = self.ctx.page.locator(selector)
-            if await locator.count() != 1:
+            count = await locator.count()
+            ended = await self._selector_zero_end(count)
+            if ended is not None:
+                return ended
+            if count != 1:
                 return {"unresolved": "selector 대상이 1개가 아님"}
             info, ident = await self._iso_on_target(selector, locator.first, False, _ISOLATED_TARGET_FN,
                                                     want_backend=True)
         except Exception as exc:  # noqa: BLE001
-            return {"unresolved": f"격리 판독 실패: {type(exc).__name__}"}
+            return self._selector_syntax_end(exc) or {"unresolved": f"격리 판독 실패: {type(exc).__name__}"}
         return {"info": info, "node": (ident[1], ident[2])} if isinstance(info, dict) else {"unresolved": "격리 판독 실패"}
 
     async def isolated_point_target(self, x: int, y: int) -> Optional[Dict[str, Any]]:
@@ -4544,12 +4634,11 @@ class ActionDispatcher:
         """selector 로 대상 요소 핸들을 만든다. 0개·여러 개면 실패 결과를 돌려준다."""
         try:
             count = await self.ctx.page.locator(selector).count()
-        except Exception as exc:  # noqa: BLE001
-            return self._result(
-                success=False, action=action, retry_safe=True,
-                error_code=ErrorCode.ELEMENT_NOT_FOUND,
-                error_message=f"selector 를 해석할 수 없습니다: {selector} ({exc})",
-            )
+        except Exception as exc:  # noqa: BLE001 — 원문은 싣지 않는다
+            return self._selector_absent(
+                SELECTOR_SYNTAX_MESSAGE if _selector_parse_error(exc) else SELECTOR_UNREAD_MESSAGE)
+        if count == 0:
+            return self._selector_absent(SELECTOR_NONE_MESSAGE)
         if count > 1:
             # WS-39: 게이트(사전 승인 click:* 등)를 지나와도 모호하면 누르지 않는다 — 게이트의 모호함
             # 오류와 같은 모양(ambiguous_target·재관찰)으로 알린다.
@@ -4565,17 +4654,9 @@ class ActionDispatcher:
                 reobserve_required=True,
                 data=data,
             )
-        if count != 1:
-            return self._result(
-                success=False, action=action, retry_safe=True,
-                error_code=ErrorCode.ELEMENT_NOT_FOUND,
-                error_message=(
-                    f"selector 가 요소 {count}개에 맞습니다: {selector} — 정확히 1개여야 합니다"
-                    " (observe_page 의 element_id 를 쓰십시오)."
-                ),
-                data={"match_count": count},
-            )
         target = await self.describe_selector_target(selector)
+        if "absent" in target or "moved" in target:
+            return target.get("absent") or self._selector_absent(SELECTOR_NONE_MESSAGE)
         return ElementHandle(
             element_id=f"selector:{selector}",
             epoch=self.ctx.engine.epoch,
@@ -4778,6 +4859,12 @@ class ActionDispatcher:
         # WS-80: select_option 의 사후 확인(고른 option == 해석한 option)은 기대 상태 충족이다 — 이미 고른 값을 다시 골라
         # 페이지가 바뀌지 않아도 성공(재시도하지 않는다).
         confirmed = bool(params.pop(_SELECT_CONFIRMED_KEY, False))
+        again = params.pop(_SELECT_AGAIN_KEY, None)
+        if again is not None:
+            kept = await self._select_again_kept(handle, again, post.satisfied)
+            if kept is False:
+                return self._select_mismatch(action, healed_flag)
+            confirmed = confirmed or kept is True
         # WS-81: 짝 라벨 check_box 의 격리 world 확인(기대값이면 성공 — 이미 그 상태 포함, 다르면 재시도 없이 실패)과
         # click 의 전후 변화(토글 효과 — 성공 + data.hidden_control).
         hidden_ok = params.pop(_HIDDEN_CONFIRMED_KEY, None)
@@ -4829,6 +4916,28 @@ class ActionDispatcher:
             )
 
         return await self._retry_unsatisfied(action, handle, params, healed_flag, before, post)
+
+    async def _select_again_kept(self, handle: ElementHandle, again: Dict[str, Any], changed: bool) -> Optional[bool]:
+        """WS-111 (#283): 이미 선택된 순번을 다시 고른 뒤(정착 뒤 한 번) 그 선택이 그대로인가 — True 그대로, False 다른
+        선택으로 바뀜(다시 보내지 않는다), None 모름(문서·대상 바뀜·판독 실패 — 기존 사후조건 판정).
+
+        changed(기존 신호로 이미 성공)면 그 순번이 계속 선택돼 있는 한(값·라벨만 바뀜) 기존 판정에 맡긴다."""
+        from perception.select_options import CONFIRM_FN
+
+        check = await self._select_eval(CONFIRM_FN, again, handle, self._locator_for(handle), False)
+        if not isinstance(check, dict):
+            return None
+        if check.get("verdict") == "match":
+            return True
+        return None if changed and check.get("kept") else False
+
+    def _select_mismatch(self, action: ActionType, healed: bool = False) -> ActionResult:
+        """고른 선택지가 해석한 선택지가 아님(WS-80) — 재관찰."""
+        from perception.select_options import MISMATCH_MESSAGE
+
+        return self._result(
+            success=False, action=action, retry_safe=True, error_code=ErrorCode.TOCTOU_MISMATCH,
+            error_message=MISMATCH_MESSAGE, reobserve_required=True, healed=healed)
 
     async def _send_element_event(
         self, action: ActionType, handle: ElementHandle, params: Dict[str, Any], healed_flag: bool
@@ -6681,10 +6790,14 @@ class ActionDispatcher:
 
         try:
             locator = self.ctx.page.locator(selector)
-            if await locator.count() != 1:
+            count = await locator.count()
+            ended = await self._selector_zero_end(count)
+            if ended is not None:
+                return ended  # WS-111: 0개를 본 호출은 여기서 끝난다
+            if count != 1:
                 return None
-        except Exception:  # noqa: BLE001 — 의도된 fail-safe: 못 읽음 = 기준 판정 그대로(강화만)
-            return None
+        except Exception as exc:  # noqa: BLE001 — 의도된 fail-safe: 못 읽음 = 기준 판정 그대로(강화만)
+            return self._selector_syntax_end(exc)
         node = SimpleNamespace(css_path=selector, is_shadow=False)
         out = await self._select_eval_scoped(proxy_fn(), {}, node, locator.first, True)
         field = out.get("field") if isinstance(out, dict) and out.get("verdict") == "proxy" else None
@@ -7201,9 +7314,7 @@ class ActionDispatcher:
                     "index": int(resolved["index"]), "value": resolved.get("value"), "label": resolved.get("label")},
                     handle, target, fixed)
                 if isinstance(check, dict) and check.get("verdict") == "differ":
-                    raise _SelectRefused(self._result(
-                        success=False, action=action, retry_safe=True, error_code=ErrorCode.TOCTOU_MISMATCH,
-                        error_message=so.MISMATCH_MESSAGE, reobserve_required=True))
+                    raise _SelectRefused(self._select_mismatch(action))
                 if isinstance(check, dict) and check.get("verdict") == "match":
                     params[_SELECT_CONFIRMED_KEY] = True
             elif params.get("value") is not None:
@@ -7212,6 +7323,8 @@ class ActionDispatcher:
                 await target.select_option(
                     index=params.get("index", 0), timeout=5000, **fk
                 )
+                if resolved is not None and resolved.get("already") is True:
+                    params[_SELECT_AGAIN_KEY] = resolved
             sent()
 
         elif action is ActionType.CHECK_BOX:

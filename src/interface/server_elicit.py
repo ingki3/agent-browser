@@ -197,6 +197,8 @@ class ElicitMixin:
         # B1: 사람에게 묻는 지금의 실제 노드를 잡는다 — 못 잡으면 결속할 수 없으니 묻지 않는다(기존 경로).
         # R2 B2: 좌표(hit-test 노드)·키(포커스 노드)도 같은 규칙.
         pinned = await self._pin_approval_target(params)
+        if isinstance(pinned, ActionResult):
+            return pinned  # WS-111: 그사이 0개 — 묻지 않고 끝낸다
         if pinned is False:
             return None
         message = elicitation_message(action, ctx.element_name or ctx.selector, components["origin"],
@@ -248,9 +250,9 @@ class ElicitMixin:
         via = self._approval_via
         components = self._approval_components(action, params, dict(decision.basis))
         pinned = await self._pin_approval_target(params)
-        if pinned is False:
+        if pinned is False or isinstance(pinned, ActionResult):
             self._approval_via = None
-            return None
+            return pinned or None  # WS-111: 그사이 0개면 그 결과로 끝낸다
         self._approval_pin = pinned
         try:
             # R3 B3 → R4: 정책 판정 자체가 작업 공간 직렬화 구간 안(_call_tool)이라 판정과 실행 사이에 락 대기가 없다.
@@ -341,7 +343,7 @@ class ElicitMixin:
 
     async def _pin_approval_target(self, params: Dict[str, Any]) -> Any:
         """사람 승인을 요청하는 지금 대상 노드를 잡는다(B1). None = 요소 대상 아님(좌표·키 — 결속 대상 없음),
-        False = 요소 대상인데 못 잡음(fail-closed), 그 밖 = 잡은 노드(PinnedTarget)."""
+        False = 요소 대상인데 못 잡음(fail-closed), ActionResult = 누를 대상 없음(WS-111), 그 밖 = 잡은 노드(PinnedTarget)."""
         from actions.dispatcher import ActionDispatcher
 
         if ActionDispatcher.pin_key(params) is None:
@@ -354,7 +356,7 @@ class ElicitMixin:
         except Exception as exc:  # noqa: BLE001
             logger.info("승인 대상 노드 확인 실패(%s)", type(exc).__name__)
             return False
-        return got.get("pin") or False
+        return self._selector_ended(got) or got.get("pin") or False
 
     async def _pinned_check(self, pin: Any, params: Dict[str, Any]) -> Dict[str, Any]:
         """실행 직전 지금 대상이 잡아 둔 그 노드인가. 요소 대상이 아니면 통과, 확인 수단·노드가 없으면 실패."""

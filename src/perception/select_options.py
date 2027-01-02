@@ -256,7 +256,14 @@ RESOLVE_FN = r"""(el, a) => {
   __COMMON__
   const r = soRead(el);
   if (!r) return {verdict: el ? 'not_select' : 'gone'};
-  if (a.index !== undefined && a.index !== null) return {verdict: 'index', total: r.length};
+  if (a.index !== undefined && a.index !== null) {
+    const o = r[a.index];
+    const out = {verdict: 'index', total: r.length};
+    // WS-111: 이미 선택된 활성 선택지를 순번으로 다시 고름 — 끝난 뒤 그대로인지 볼 근거(문서·순번·값·라벨)를 함께 돌려준다.
+    if (!o || !o.selected || o.disabled) return out;
+    return Object.assign(out, {already: true, index: a.index, value: o.value, label: soNorm(o.label),
+                               doc: performance.timeOrigin});
+  }
   const v = String(a.value);
   let hit = -1;
   for (let i = 0; i < r.length; i++) { if (r[i].value === v) { hit = i; break; } }
@@ -272,15 +279,19 @@ RESOLVE_FN = r"""(el, a) => {
   return {verdict: 'ok', index: hit, value: r[hit].value, label: soNorm(r[hit].label), already: r[hit].selected};
 }""".replace("__COMMON__", SO_COMMON_JS).replace("__MAXC__", str(MAX_CANDIDATES))
 
-#: 확인: (el, {index, value, label}) → {verdict: match|differ|gone} — 고른 option 이 해석한 그 option 인가.
+#: 확인: (el, {index, value, label}) → {verdict: match|differ|gone} — 고른 option 이 해석한 그 option 인가. doc 이 있으면
+#: (WS-111 순번 재선택) 같은 문서에서 **그 순번만** 선택돼 있어야 하고, 값·라벨만 달라졌으면 kept 를 단다.
 CONFIRM_FN = r"""(el, a) => {
   __COMMON__
-  const r = soRead(el);
+  const again = a.doc !== undefined;
+  const r = again && performance.timeOrigin !== a.doc ? null : soRead(el);
   if (!r) return {verdict: 'gone'};
   const o = r[a.index];
   if (!o || !o.selected) return {verdict: 'differ'};
+  if (again && r.some((x, i) => x.selected && i !== a.index)) return {verdict: 'differ'};
   if (!el.multiple && el.selectedIndex !== a.index) return {verdict: 'differ'};
-  return {verdict: o.value === a.value && soNorm(o.label) === a.label ? 'match' : 'differ'};
+  if (o.value === a.value && soNorm(o.label) === a.label) return {verdict: 'match'};
+  return again ? {verdict: 'differ', kept: true} : {verdict: 'differ'};
 }""".replace("__COMMON__", SO_COMMON_JS)
 
 
