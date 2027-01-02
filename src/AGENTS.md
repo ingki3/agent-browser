@@ -1176,17 +1176,6 @@ href 가 완전히 같으면 자리표시자로 보고 준비 대기와 같은 �
 > **교훈**: fail-closed 는 '누르지 않음'이지 '사람에게 보냄'이 아니다. 에이전트가 스스로 풀 수 있는 실패(모호함)를
 > 사람 승인으로 보내면 승인 명령을 칠 수 없는 사용자(텔레그램)에서 진행이 멈춘다(실사용 2026-10-10, '항공편 더보기').
 
-#### 한 줄 칸의 본문 끝 줄바꿈 — press_enter 와 같은 결과 판정 (WS-111 #258)
-
-`type_text("본문\n")` 의 새 성공은 `ActionDispatcher._newline_verdict` 한 곳에서만 난다: `_NewlineWatch` 가 그 Enter 직전부터 적은
-문서 이동이 정상으로 도착했거나(`navigated`), 고정 노드에 본문이 남았거나(`value_applied`). 나머지는 None 을 돌려 기존 판정이
-이어진다. 대상은 `_newline_body`(끝 줄바꿈 1개) + `<input>` 만. 반환 직전 `_newline_final` 이 동기로 다시 본다.
-개행 입력 뒤 민감 판독은 `_unless_leaving` 으로 기다린다 — 상한은 **문서 요청이 미결일 때만** 건다(느린 페이지의 민감 판독을
-시간 때문에 놓치지 않는다). 테스트 `tests/interface/test_ws111_newline_enter.py`.
-
-> **교훈**: 대기를 줄이면 판정 시점도 바뀐다. `nav_settle=False` 의 기존 `navigation_started` 성공은 '마감이 지난 뒤 판정'에
-> 기대고 있어서, 단순히 빨리 끝내면 기존 성공이 실패가 된다 — 대상 밖 입력은 마감을 넘긴 뒤 판정하게 둔다.
-
 #### SDK 메이저 호환 (WS-14)
 
 MCP SDK는 1.x와 2.x의 API가 다릅니다.

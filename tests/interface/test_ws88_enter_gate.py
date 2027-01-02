@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Iterator, List, Tuple
 
@@ -361,7 +360,7 @@ async def test_default_submitter_siblings_never_post_unapproved(sib_site, mode):
 
 
 @requires_chromium
-@pytest.mark.parametrize("mode", ["type_enter", "press_key", "newline"])
+@pytest.mark.parametrize("mode", ["type_enter", "press_key"])
 async def test_default_submitter_get_controls_still_pass(sib_site, mode):
     async with BrowserMCPServer() as server:
         for path in SUBMITTER_GET_OK:
@@ -545,14 +544,11 @@ async def test_enter_paths_agree_on_get_form(site):
         await _call(server, ActionType.NAVIGATE, {"url": site.base + "/n_get_search"})
         eid, epoch = await _target(server, "검색어")
         start = len(site.requests)
-        began = time.monotonic()
         c = await _call(server, ActionType.TYPE_TEXT, {"element_id": eid, "epoch": epoch, "text": "abc\n"})
-        took = time.monotonic() - began
     assert a["result"].success and b["result"].success, (a["result"].error_message, b["result"].error_message)
-    # 개행 입력: 게이트는 통과(승인 없음)하고 Enter 가 폼을 한 번 제출한다 — 결과도 같은 성공(WS-111 #258), 30초 대기 없음.
-    assert c.success, (c.error_code, c.error_message)
-    assert took < 5.0, took
-    assert [p for _m, p in site.requests[start:] if p.startswith("/results")] == ["/results?q=abc"], site.requests[start:]
+    # 개행 입력: 게이트는 통과(승인 없음)하고 Enter 가 폼을 실제로 제출한다 — 값 사후조건(이동 뒤 칸 없음)은 이 시험 밖.
+    assert c.error_code is not ErrorCode.HITL_UNATTENDED_BLOCKED, c.error_message
+    assert _submitted(site, "/results?q=abc", start)
 
 
 @requires_chromium
